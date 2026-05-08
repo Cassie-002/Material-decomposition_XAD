@@ -9,14 +9,20 @@ the x-ray attenuation components.
 Changelog:
   20240710: version to accompany publication
 """
+import os
 import numpy as np  # access to fast math
 
 # Read attenuation vs energy for interesting stuff; original data from NIST
+# Resolve the data path relative to this file so the app can be launched
+# from any working directory.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
 NIST = {}
 density = {}
 materials = ['Water', 'PMMA', 'Teflon']
 for mat in materials:
-    with open('data/NIST/{}.tsv'.format(mat), 'r') as fin:
+    _path = os.path.join(_HERE, 'NIST', '{}.tsv'.format(mat))
+    with open(_path, 'r') as fin:
         data = fin.read().splitlines() # read whole file and split on '\n'
     # material water
     # density 1.0
@@ -34,19 +40,19 @@ for mat in materials:
 # define some helpers for later
 def dPE(material, keV):
     # return the photo-electric part of the mass attenuation of given material at given energy
-    return density[material]*NIST[material][keV]['pe']
+    return density[material]*NIST[material][int(round(keV))]['pe']
 
 def dRA(material, keV):
     # return the rayleigh scatter part of the mass attenuation of given material at given energy
-    return density[material]*NIST[material][keV]['ra']
+    return density[material]*NIST[material][int(round(keV))]['ra']
 
 def dCS(material, keV):
     # return the compton scatter part of the mass attenuation of given material at given energy
-    return density[material]*NIST[material][keV]['cs']
+    return density[material]*NIST[material][int(round(keV))]['cs']
 
 def MU(material, keV):
     # return the total mass attenuation of given material at given energy
-    stuff = NIST[material][keV]
+    stuff = NIST[material][int(round(keV))]
     
     return density[material]*(stuff['pe']+stuff['ra']+stuff['cs'])
 
@@ -62,4 +68,3 @@ def kleinNishina(keV):
     f4 = (1.+3.*a)/(g*g)
         
     return f1*( f2-f3 )+f3/2.-f4
-
