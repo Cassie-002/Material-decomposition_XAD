@@ -1,22 +1,16 @@
-import base64
-import datetime
-import json
 import os
 import re
 import sys
 import uuid
 from itertools import cycle
 
-# xad_models.py loads data via a path relative to the working directory.
-# Force the cwd to this script's folder so it always finds its files.
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
-
+# NOTE: os.chdir() was intentionally removed. xad_models.py resolves its
+# NIST data folder via _HERE (os.path.abspath(__file__)), so the app works
+# correctly regardless of the process working directory.
 import numpy as np
 import pydicom as dcm
+from matplotlib.path import Path as _MPath
 from PyQt5.QtCore import (
-    QByteArray,
-    QBuffer,
-    QIODevice,
     QLineF,
     QPointF,
     QRectF,
@@ -90,9 +84,23 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import binary_erosion, gaussian_filter
 
 import xad_models as XM
+
+# Maximum number of points to pass into np.histogram2d to avoid huge memory allocations.
+MAX_HISTOGRAM_SAMPLES = 10_000_000
+
+_MIX_COLORS = [
+    "#6ec6ff",
+    "#ffd166",
+    "#a8e6a3",
+    "#ff9f7f",
+    "#c9b1ff",
+    "#f9a8d4",
+    "#86efac",
+    "#fde68a",
+]
 
 
 def get_HUpecs(keVHUhi, keVHUlo, keVref, scaling="Water"):
@@ -120,11 +128,25 @@ def get_HUpecs(keVHUhi, keVHUlo, keVref, scaling="Water"):
             for k in [khi, klo]
         ]
         g_cs = [XM.dCS(scaling, k) / XM.dCS(scaling, keVref) for k in [khi, klo]]
-    cs = (
-        (muhi - mulo * g_pe[0] / g_pe[1])
-        / g_cs[0]
-        / (1.0 - g_cs[1] / g_cs[0] * g_pe[0] / g_pe[1])
-    )
+    # Guard against degenerate scaling values that would cause division by zero.
+    if abs(g_pe[1]) < 1e-12:
+        raise RuntimeError(
+            f"get_HUpecs: g_pe[1] is near zero (scaling={scaling!r}, klo={klo}).\n"
+            "The photoelectric/Rayleigh scaling factor for the low-energy beam is "
+            "effectively zero, which makes the XAD system singular. Check your keV "
+            "values and scaling material."
+        )
+    pe_ratio = g_pe[0] / g_pe[1]
+    cs_ratio = g_cs[1] / g_cs[0] if abs(g_cs[0]) > 1e-12 else 0.0
+    denom = 1.0 - cs_ratio * pe_ratio
+    if abs(denom) < 1e-12 or abs(g_cs[0]) < 1e-12:
+        raise RuntimeError(
+            f"get_HUpecs: XAD system is singular (denom={denom:.3e}, "
+            f"g_cs[0]={g_cs[0]:.3e}). "
+            "The two energy levels may be too close together or the scaling "
+            "material has degenerate Compton scatter at these energies."
+        )
+    cs = (muhi - mulo * pe_ratio) / g_cs[0] / denom
     pe = (mulo - cs * g_cs[1]) / g_pe[1]
     return (
         1000
@@ -135,19 +157,44 @@ def get_HUpecs(keVHUhi, keVHUlo, keVref, scaling="Water"):
 
 
 def _read_pixel_array(ds):
+    """Decode DICOM pixel data, optionally importing codec libraries on first failure."""
     try:
         return ds.pixel_array.astype(np.float32)
     except Exception as e0:
+        # Try importing optional codec packages. If one loads successfully,
+        # re-read the dataset from its filename so the new handler is used.
+        filename = getattr(ds, "filename", None)
         for pkg in ("pylibjpeg", "gdcm"):
             try:
                 __import__(pkg)
+                if filename:
+                    import pydicom as _dcm
+
+                    ds_retry = _dcmread_compat(filename)
+                    return ds_retry.pixel_array.astype(np.float32)
+                # No filename available — try with the already-loaded dataset
                 return ds.pixel_array.astype(np.float32)
             except ImportError:
+                pass
+            except Exception:
                 pass
         raise RuntimeError(
             f"Cannot decode DICOM pixels.\n"
             f"Run: pip install pylibjpeg pylibjpeg-libjpeg pylibjpeg-openjpeg\n{e0}"
         ) from e0
+
+
+def _dcmread_compat(path, **kwargs):
+    """Read DICOM, retrying non-preamble files with force=True."""
+    try:
+        return dcm.dcmread(path, **kwargs)
+    except Exception as exc:
+        msg = str(exc)
+        if "DICM" not in msg and "File Meta Information" not in msg:
+            raise
+        forced = dict(kwargs)
+        forced["force"] = True
+        return dcm.dcmread(path, **forced)
 
 
 class DicomVolume:
@@ -159,12 +206,55 @@ class DicomVolume:
         self.ps = ps  # pixel spacing [row_mm, col_mm]
         self.ss = ss  # slice spacing / thickness in mm
         self.ax_aspect = float(ps[0]) / float(ps[1])
+        # Display aspect is vertical physical spacing / horizontal physical spacing.
+        # Coronal and sagittal arrays are transposed to (z, in-plane), so z spacing
+        # belongs to the vertical image axis.
         self.cor_aspect = float(ss) / float(ps[1])
         self.sag_aspect = float(ss) / float(ps[0])
 
     @property
     def shape_hwn(self):
         return self.vol.shape
+
+    def rotated(self, rot):
+        """Return a copy rotated by quarter turns in the (axial, coronal, sagittal) plane.
+
+        `rot` is a tuple (k_ax, k_cor, k_sag); a bare int rotates only the axial plane.
+        """
+        rot = _norm_rot(rot)
+        if not any(rot):
+            return self
+        vol = rotate_volume_array(self.vol, rot)
+        sp = [float(self.ps[0]), float(self.ps[1]), float(self.ss)]
+        z_touched = False
+        for k, (a, b) in zip(rot, _ROT_PLANES):
+            if k % 2:
+                sp[a], sp[b] = sp[b], sp[a]
+            if k and 2 in (a, b):
+                z_touched = True
+        z_locs = self.z_locs
+        if z_touched:
+            # The slice axis changed, so the old z positions no longer apply.
+            z_locs = float(self.z_locs[0]) + np.arange(vol.shape[2]) * sp[2]
+        return DicomVolume(vol, z_locs, sp[:2], sp[2])
+
+
+# Planes (pairs of volume axes) for rotation in the Ax / Cor / Sag view.
+_ROT_PLANES = ((0, 1), (1, 2), (0, 2))
+
+
+def _norm_rot(rot):
+    if isinstance(rot, (int, np.integer)):
+        rot = (int(rot), 0, 0)
+    return tuple(int(k) % 4 for k in rot)
+
+
+def rotate_volume_array(arr, rot):
+    """Rotate a (H, W, N) array by quarter turns in each view plane (counter-clockwise)."""
+    for k, axes in zip(_norm_rot(rot), _ROT_PLANES):
+        if k:
+            arr = np.rot90(arr, k, axes=axes)
+    return np.ascontiguousarray(arr)
 
 
 def read_dicom_path(path):
@@ -177,16 +267,16 @@ def read_dicom_path(path):
         files = [
             os.path.join(path, f)
             for f in os.listdir(path)
-            if f.lower().endswith(".dcm")
+            if os.path.isfile(os.path.join(path, f)) and not f.startswith(".")
         ]
         if not files:
-            raise FileNotFoundError(f"No DICOM files in {path}")
+            raise FileNotFoundError(f"No files in {path}")
     return files
 
 
 def read_dicom_folder(folder):
     files = read_dicom_path(folder)
-    headers = [(dcm.dcmread(fp, stop_before_pixels=True), fp) for fp in files]
+    headers = [(_dcmread_compat(fp, stop_before_pixels=True), fp) for fp in files]
 
     def _z(ds_fp):
         ds, fp = ds_fp
@@ -201,12 +291,29 @@ def read_dicom_folder(folder):
         return None
 
     headers = [(ds, fp) for ds, fp in headers if _z((ds, fp)) is not None]
+    skipped = len(files) - len(headers)
+    if skipped:
+        import warnings
+
+        warnings.warn(
+            f"read_dicom_folder: {skipped} file(s) skipped because neither "
+            "SliceLocation nor ImagePositionPatient[2] could be read. "
+            "These files will be absent from the volume.",
+            stacklevel=2,
+        )
     headers.sort(key=lambda p: _z(p))
     slices, z_locs = [], []
     for ds, fp in headers:
-        full = dcm.dcmread(fp)
+        full = _dcmread_compat(fp)
         arr = _read_pixel_array(full)
         if arr.ndim == 3:
+            import warnings
+
+            warnings.warn(
+                f"read_dicom_folder: {fp} contains a 3-D pixel array "
+                f"(shape {arr.shape}); only the first channel will be used.",
+                stacklevel=2,
+            )
             arr = arr[..., 0]
         slices.append(full.RescaleIntercept + full.RescaleSlope * arr)
         z_locs.append(_z((ds, fp)))
@@ -217,10 +324,17 @@ def read_dicom_folder(folder):
         ps = [float(x) for x in ds0.PixelSpacing]
     except:
         ps = [1.0, 1.0]
-    try:
-        ss = float(ds0.SliceThickness)
-    except:
-        ss = abs(z_arr[1] - z_arr[0]) if len(z_arr) > 1 else 1.0
+    # Physical distance between slice centres is what matters for coronal/sagittal
+    # geometry; SliceThickness can differ from it (overlapping/gapped slices).
+    dz = np.abs(np.diff(z_arr))
+    dz = dz[dz > 1e-6]
+    if len(dz):
+        ss = float(np.median(dz))
+    else:
+        try:
+            ss = float(ds0.SliceThickness)
+        except:
+            ss = 1.0
     return DicomVolume(vol_hwn, z_arr, ps, ss)
 
 
@@ -255,7 +369,11 @@ def read_nifti_volume(path: str) -> DicomVolume:
     n_slices = vol_hwn.shape[2]
     aff = img.affine
     k_indices = np.arange(n_slices, dtype=np.float64)
-    z_locs = aff[2, 0] * 0 + aff[2, 1] * 0 + aff[2, 2] * k_indices + aff[2, 3]
+    # Compute the z-coordinate of each slice from the affine transform.
+    # This assumes the volume is axis-aligned (no oblique angulation); for
+    # oblique acquisitions the full dot product aff[2,:3] @ ijk + aff[2,3]
+    # would be needed.  Axial acquisitions are the common case for spectral CT.
+    z_locs = aff[2, 2] * k_indices + aff[2, 3]
     z_locs = z_locs.astype(np.float64)
 
     return DicomVolume(vol_hwn, z_locs, ps, ss)
@@ -270,23 +388,36 @@ def read_volume(path: str) -> DicomVolume:
 def z_match_volumes(dv_hi, dv_lo):
     z_hi, z_lo = dv_hi.z_locs, dv_lo.z_locs
     z_ref = z_lo
-    tol = np.mean(np.abs(np.diff(z_ref))) * 0.6
+    diffs = np.abs(np.diff(z_ref))
+    if len(diffs) == 0:
+        # Single-slice volume — use a generous tolerance of 1 mm
+        tol = 1.0
+    else:
+        tol = np.mean(diffs) * 0.6
 
     def _resample(vol, z_src, z_dst):
         idxs = np.argmin(np.abs(z_src[:, None] - z_dst[None, :]), axis=0)
         good = np.abs(z_src[idxs] - z_dst) < tol
+        if np.array_equal(idxs, np.arange(len(z_dst), dtype=idxs.dtype)):
+            return vol, good
         return vol[:, :, idxs], good
 
     vol_hi_rs, good = _resample(dv_hi.vol, z_hi, z_ref)
-    vol_hi_out = vol_hi_rs[:, :, good]
-    vol_lo_out = dv_lo.vol[:, :, good]
     z_out = z_ref[good]
-    if vol_hi_out.shape[2] == 0:
+    if not np.any(good):
         raise RuntimeError(
             "Z-matching: no overlapping slices.\n"
             f"Hi z: {z_hi[0]:.1f}--{z_hi[-1]:.1f} mm\n"
             f"Lo z: {z_lo[0]:.1f}--{z_lo[-1]:.1f} mm"
         )
+
+    if good.all():
+        vol_hi_out = vol_hi_rs
+        vol_lo_out = dv_lo.vol
+    else:
+        vol_hi_out = vol_hi_rs[:, :, good]
+        vol_lo_out = dv_lo.vol[:, :, good]
+
     return vol_hi_out, vol_lo_out, z_out
 
 
@@ -312,18 +443,35 @@ class Material:
             elif parts[0].lower() == "rho" and len(parts) >= 2:
                 try:
                     self.rho = float(parts[1])
-                except:
-                    pass
+                except ValueError as exc:
+                    import warnings
+
+                    warnings.warn(
+                        f"Material '{self.name}': could not parse rho '{parts[1]}': {exc}"
+                    )
         kevs, ras, css, pes = [], [], [], []
         for line in lines:
             parts = [p.strip() for p in line.split("\t")]
             try:
-                kevs.append(float(parts[0]))
-                ras.append(float(parts[1]))
-                css.append(float(parts[2]))
-                pes.append(float(parts[3]))
-            except:
-                pass
+                kev_val = float(parts[0])
+            except (ValueError, IndexError):
+                continue  # header row or blank line — skip silently
+            try:
+                ra_val = float(parts[1])
+                cs_val = float(parts[2])
+                pe_val = float(parts[3])
+            except (ValueError, IndexError) as exc:
+                import warnings
+
+                warnings.warn(
+                    f"Material '{self.name}': skipping malformed data row "
+                    f"at keV={kev_val}: {exc}"
+                )
+                continue
+            kevs.append(kev_val)
+            ras.append(ra_val)
+            css.append(cs_val)
+            pes.append(pe_val)
         self._kev = np.array(kevs)
         self._ra = np.array(ras)
         self._cs = np.array(css)
@@ -373,9 +521,9 @@ ALL_VIEWS = (VIEW_AX, VIEW_CO, VIEW_SA)
 
 # Scatter-plot space identifiers
 SPACE_XAD = "xad"  # HUpe (y) vs HUcs (x)  — derived decomposition
-# FIX #1: Raw space now has HU_hi on X axis, HU_lo on Y axis
 SPACE_RAW = "raw"  # HUhi (x) vs HUlo (y)  — raw scanner HU values
 
+# In AVW heb je de optie met/zonder image header erop te printen. Als dit er wel op staat moet je deze op 35 zetten.
 PHILIPS_ROWS = 0
 SCATTER_R = 1
 
@@ -400,7 +548,7 @@ WW_PRESETS = {
 }
 XAD_CS_LIM = (-1000, 500)
 XAD_PE_LIM = (-200, 500)
-# Raw HU limits — will be recomputed from data; these are sensible defaults
+# TBD, dit is normaal wel ok. soms tot 3000
 RAW_HI_LIM = (-1000, 2000)
 RAW_LO_LIM = (-1000, 2000)
 
@@ -535,11 +683,23 @@ def colormap_grey(t):
     return out
 
 
+def colormap_grey_inv(t):
+    t = np.clip(t, 0, 1)
+    v = (255 - t * 255).astype(np.uint8)
+    out = np.zeros((*t.shape, 4), dtype=np.uint8)
+    out[..., 0] = v
+    out[..., 1] = v
+    out[..., 2] = v
+    out[..., 3] = 255
+    return out
+
+
 COLORMAPS = {
     "Magma": colormap_magma,
     "Viridis": colormap_viridis,
     "Inferno": colormap_inferno,
     "Grey": colormap_grey,
+    "Grey (inv)": colormap_grey_inv,
 }
 
 
@@ -551,6 +711,15 @@ def apply_aspect_to_pixmap(arr2d_u8, aspect_h_over_w: float) -> QPixmap:
     if new_h == rows:
         return pm
     return pm.scaled(cols, new_h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+
+
+def scale_pixmap_height(pm: QPixmap, aspect_h_over_w: float) -> QPixmap:
+    if pm.isNull():
+        return pm
+    new_h = max(1, int(round(pm.height() * aspect_h_over_w)))
+    if new_h == pm.height():
+        return pm
+    return pm.scaled(pm.width(), new_h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
 
 
 # ── XAD histogram (shared base for both spaces) ──────────────────────────────
@@ -593,7 +762,15 @@ class ScatterHistogram:
         return self.py_to_y(py, img_h)
 
     def build(
-        self, x_data, y_data, gauss, sl=None, excl_rois=None, x_lim=None, y_lim=None
+        self,
+        x_data,
+        y_data,
+        gauss,
+        sl=None,
+        excl_rois=None,
+        seg_mask=None,
+        x_lim=None,
+        y_lim=None,
     ):
         H, W, N = x_data.shape
         rows = slice(PHILIPS_ROWS, None) if H > PHILIPS_ROWS else slice(None)
@@ -607,7 +784,17 @@ class ScatterHistogram:
             if sl is not None
             else y_data[rows].reshape(-1)
         )
+        seg_flat = None
+        if seg_mask is not None:
+            seg_mask = np.asarray(seg_mask, dtype=bool)
+            seg_flat = (
+                seg_mask[rows, :, sl].reshape(-1)
+                if sl is not None
+                else seg_mask[rows].reshape(-1)
+            )
         ok = np.isfinite(xf) & np.isfinite(yf)
+        if seg_flat is not None:
+            ok = ok & seg_flat
         xf = xf[ok].copy()
         yf = yf[ok].copy()
         if len(xf) == 0:
@@ -619,6 +806,12 @@ class ScatterHistogram:
             self.y_lim = y_lim
         xl, xh = self.x_lim
         yl, yh = self.y_lim
+        if not (
+            np.isfinite(xl) and np.isfinite(xh) and np.isfinite(yl) and np.isfinite(yh)
+        ):
+            return
+        if xl >= xh or yl >= yh:
+            return
 
         if excl_rois:
             pts = np.column_stack([xf, yf])
@@ -631,6 +824,17 @@ class ScatterHistogram:
             yf = yf[keep].copy()
         if len(xf) == 0:
             return
+
+        in_range = (xf >= xl) & (xf <= xh) & (yf >= yl) & (yf <= yh)
+        if not np.any(in_range):
+            return
+        xf = xf[in_range].copy()
+        yf = yf[in_range].copy()
+
+        if len(xf) > MAX_HISTOGRAM_SAMPLES:
+            step = int(np.ceil(len(xf) / MAX_HISTOGRAM_SAMPLES))
+            xf = xf[::step].copy()
+            yf = yf[::step].copy()
 
         h, _, _ = np.histogram2d(xf, yf, bins=self.bins, range=[[xl, xh], [yl, yh]])
         if gauss:
@@ -652,13 +856,14 @@ class XADHistogram(ScatterHistogram):
         self.x_lim = XAD_CS_LIM
         self.y_lim = XAD_PE_LIM
 
-    def build(self, HUpe, HUcs, gauss, sl=None, excl_rois=None):
+    def build(self, HUpe, HUcs, gauss, sl=None, excl_rois=None, seg_mask=None):
         super().build(
             HUcs,
             HUpe,
             gauss,
             sl=sl,
             excl_rois=excl_rois,
+            seg_mask=seg_mask,
             x_lim=XAD_CS_LIM,
             y_lim=XAD_PE_LIM,
         )
@@ -666,7 +871,7 @@ class XADHistogram(ScatterHistogram):
 
 class RawHistogram(ScatterHistogram):
     """
-    FIX #1: HU_hi on X axis, HU_lo on Y axis.
+    HU_hi on X axis, HU_lo on Y axis.
     build(HUhi, HUlo, ...) -> x=HUhi, y=HUlo
     """
 
@@ -675,13 +880,21 @@ class RawHistogram(ScatterHistogram):
         self.x_lim = list(RAW_HI_LIM)  # x = HU_hi
         self.y_lim = list(RAW_LO_LIM)  # y = HU_lo
 
-    def build(self, HUhi, HUlo, gauss, sl=None, excl_rois=None):
+    def build(self, HUhi, HUlo, gauss, sl=None, excl_rois=None, seg_mask=None):
         """x=HUhi (high energy), y=HUlo (low energy)."""
         H, W, N = HUhi.shape
         rows = slice(PHILIPS_ROWS, None) if H > PHILIPS_ROWS else slice(None)
         xf = HUhi[rows].reshape(-1) if sl is None else HUhi[rows, :, sl].reshape(-1)
         yf = HUlo[rows].reshape(-1) if sl is None else HUlo[rows, :, sl].reshape(-1)
         ok = np.isfinite(xf) & np.isfinite(yf)
+        if seg_mask is not None:
+            seg_mask = np.asarray(seg_mask, dtype=bool)
+            seg_flat = (
+                seg_mask[rows].reshape(-1)
+                if sl is None
+                else seg_mask[rows, :, sl].reshape(-1)
+            )
+            ok &= seg_flat
         xf = xf[ok]
         yf = yf[ok]
         if len(xf):
@@ -692,14 +905,19 @@ class RawHistogram(ScatterHistogram):
             y_lim = tuple(RAW_LO_LIM)
         # x=HUhi, y=HUlo
         super().build(
-            HUhi, HUlo, gauss, sl=sl, excl_rois=excl_rois, x_lim=x_lim, y_lim=y_lim
+            HUhi,
+            HUlo,
+            gauss,
+            sl=sl,
+            excl_rois=excl_rois,
+            seg_mask=seg_mask,
+            x_lim=x_lim,
+            y_lim=y_lim,
         )
 
 
 def _fast_mask(poly_xy, pts):
-    from matplotlib.path import Path as MPath
-
-    p = MPath(poly_xy)
+    p = _MPath(poly_xy)
     ext = p.get_extents()
     inbox = (
         (pts[:, 0] >= ext.x0)
@@ -851,28 +1069,27 @@ class CTColorBar(QWidget):
         self._drag = None
 
 
-# ── compute worker ────────────────────────────────────────────────────────────
 class LoadWorker(QThread):
-    """Generic threaded volume loader for showing a progress dialog during I/O."""
-    done = pyqtSignal(object)   # emits the DicomVolume on success
+    done = pyqtSignal(object)
     error = pyqtSignal(str)
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, rot=(0, 0, 0)):
         super().__init__()
         self._path = path
+        self._rot = rot
 
     def run(self):
         try:
-            vol = read_volume(self._path)
+            vol = read_volume(self._path).rotated(self._rot)
             self.done.emit(vol)
         except Exception as exc:
             self.error.emit(str(exc))
 
 
 class ComputeWorker(QThread):
-    done = pyqtSignal(object, object, object, object, object)
+    done = pyqtSignal(object, object, object, object, object, object)
     error = pyqtSignal(str)
-    progress = pyqtSignal(int, int)   # (current, total)
+    progress = pyqtSignal(int, int)  # (current, total)
 
     def __init__(self, dv_hi, dv_lo, kh, kl, kr, sl_range=None):
         super().__init__()
@@ -902,23 +1119,22 @@ class ComputeWorker(QThread):
                     (self.kh, vh[:, :, i]), (self.kl, vl[:, :, i]), self.kr
                 )
                 self.progress.emit(i + 1, N)
-            self.done.emit(pe, cs, vl, z_common, self.dv_lo)
+            self.done.emit(pe, cs, vl, vh, z_common, self.dv_lo)
         except Exception as exc:
             self.error.emit(str(exc))
 
 
 # ── ROI ───────────────────────────────────────────────────────────────────────
 class ROI:
-    _counter = 1
+    """Represents a region of interest drawn on the CT or scatter view."""
 
-    def __init__(self, source, kind, color, view):
+    def __init__(self, source, kind, color, view, counter=0):
         self.id = str(uuid.uuid4())
         self.source = source
         self.kind = kind
         self.color = color
         self.view = view
-        self.label = f"ROI {ROI._counter}"
-        ROI._counter += 1
+        self.label = f"ROI {counter}"
         self.verts = None
         self.pixels = None
         self._cache = {}
@@ -953,19 +1169,75 @@ class ROI:
         return roi
 
 
+class Segmentation:
+    def __init__(self, name, mask, color="#ff00ff", opacity=0.35):
+        self.name = name
+        self.mask = mask.astype(bool)
+        self.color = color
+        self.opacity = float(np.clip(opacity, 0.0, 1.0))
+        self.visible = True
+        self.contour = False
+        self.active = False
+        self.overlay_item = None
+        self.contour_item = None
+
+    def set_color(self, color):
+        self.color = color
+
+    def set_opacity(self, opacity):
+        self.opacity = float(np.clip(opacity, 0.0, 1.0))
+
+    def set_visible(self, visible):
+        self.visible = bool(visible)
+
+    def set_contour(self, contour):
+        self.contour = bool(contour)
+
+
+def _get_segmentation_slice(mask, view, sl):
+    H, W, N = mask.shape
+    if view == VIEW_AX:
+        return mask[:, :, np.clip(sl, 0, N - 1)]
+    if view == VIEW_CO:
+        return mask[np.clip(sl, 0, H - 1), :, :].T
+    return mask[:, np.clip(sl, 0, W - 1), :].T
+
+
+def _mask_slice_to_pixmap(mask2d, color, opacity=0.35):
+    if mask2d is None:
+        return QPixmap()
+    h, w = mask2d.shape
+    if h == 0 or w == 0:
+        return QPixmap()
+    if not np.any(mask2d):
+        return QPixmap(w, h)
+    color_obj = QColor(color)
+    alpha = int(np.clip(opacity, 0.0, 1.0) * 255)
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    rgba[mask2d, 0] = color_obj.red()
+    rgba[mask2d, 1] = color_obj.green()
+    rgba[mask2d, 2] = color_obj.blue()
+    rgba[mask2d, 3] = alpha
+    qimg = QImage(rgba.data, w, h, w * 4, QImage.Format_ARGB32)
+    return QPixmap.fromImage(qimg.copy())
+
+
 # ── Graphics items ────────────────────────────────────────────────────────────
 class PixelOverlayItem(QGraphicsItem):
-    def __init__(self, xi, yi, color, opacity=0.6):
+    def __init__(self, xi, yi, color, opacity=0.6, row_h=1.0):
         super().__init__()
         self._xi = xi.astype(np.int32)
         self._yi = yi.astype(np.int32)
         self._color = QColor(color)
+        # Height of one drawn pixel; > 1 when voxel rows are stretched in the
+        # coronal/sagittal view so adjacent slices leave no gaps.
+        self._row_h = max(1.0, float(row_h))
         if len(xi):
             self._rect = QRectF(
                 float(xi.min()),
                 float(yi.min()),
                 float(xi.max() - xi.min() + 1),
-                float(yi.max() - yi.min() + 1),
+                float(yi.max() - yi.min()) + self._row_h,
             )
         else:
             self._rect = QRectF()
@@ -979,8 +1251,11 @@ class PixelOverlayItem(QGraphicsItem):
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(self._color))
         path = QPainterPath()
+        # Winding fill: stretched voxels overlap by a sub-pixel, and the default
+        # odd-even rule would punch hairline holes where they do.
+        path.setFillRule(Qt.WindingFill)
         for x, y in zip(self._xi, self._yi):
-            path.addRect(QRectF(float(x), float(y), 1.0, 1.0))
+            path.addRect(QRectF(float(x), float(y), 1.0, self._row_h))
         painter.drawPath(path)
 
     def update_color(self, color):
@@ -1031,9 +1306,41 @@ class ScatterItem(QGraphicsItem):
         self.update()
 
 
-class _LineLabel(QGraphicsItem):
-    """Two-line horizontal label: title row + stats row, with dark background."""
+class ScatterCenterItem(QGraphicsItem):
+    def __init__(self, px, py):
+        super().__init__()
+        self._pt = QPointF(float(px), float(py))
+        r = 6.0
+        self._rect = QRectF(self._pt.x() - r, self._pt.y() - r, 2 * r, 2 * r)
+        self.setZValue(30)
 
+    def boundingRect(self):
+        return self._rect
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(QPen(QColor("#000000"), 3.0))
+        painter.setBrush(QBrush(QColor("#fff200")))
+        painter.drawEllipse(self._pt, 4.5, 4.5)
+        painter.setPen(QPen(QColor("#ffffff"), 1.2))
+        painter.drawLine(
+            QPointF(self._pt.x() - 7, self._pt.y()),
+            QPointF(self._pt.x() + 7, self._pt.y()),
+        )
+        painter.drawLine(
+            QPointF(self._pt.x(), self._pt.y() - 7),
+            QPointF(self._pt.x(), self._pt.y() + 7),
+        )
+
+    def update_color(self, color):
+        self.update()
+
+    def update_opacity(self, opacity):
+        self.setOpacity(1.0)
+        self.update()
+
+
+class _LineLabel(QGraphicsItem):
     _FONT_TITLE = QFont("Monospace", 8, QFont.Bold)
     _FONT_STATS = QFont("Monospace", 8)
 
@@ -1100,11 +1407,12 @@ class MaterialPointItem(QGraphicsItem):
 
 class MaterialLegendItem(QGraphicsItem):
     """Top-right corner legend showing all visible materials with colored circles."""
+
     _FONT = QFont("Monospace", 8)
     _R = 5.0
     _PAD = 6
     _ROW_H = 18
-    _MARGIN = 8   # margin from top-right corner of the image
+    _MARGIN = 8  # margin from top-right corner of the image
 
     def __init__(self, entries: list, img_w: float, img_h: float):
         """entries: list of (name, color_str)"""
@@ -1246,6 +1554,8 @@ class ROIOutlineItem(QGraphicsPathItem):
 class ImageView(QGraphicsView):
     roi_finished = pyqtSignal(np.ndarray)
     pixels_finished = pyqtSignal(np.ndarray)
+    # Emits (scene_x, scene_y) while the mouse is over the image; (-1,-1) on leave
+    hover_moved = pyqtSignal(float, float)
 
     def __init__(self, mode="ct", parent=None):
         super().__init__(parent)
@@ -1367,6 +1677,9 @@ class ImageView(QGraphicsView):
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - d.y())
             return
         sp = self.mapToScene(ev.pos())
+        # Emit hover position for value readout
+        if 0 <= sp.x() < self._img_w and 0 <= sp.y() < self._img_h:
+            self.hover_moved.emit(sp.x(), sp.y())
         if self._tool == ROI_PIXEL and self._drawing:
             self._add_pixel_point(sp)
         elif self._tool in (ROI_POLYGON, ROI_EXCLUDE) and self._poly_pts:
@@ -1374,6 +1687,10 @@ class ImageView(QGraphicsView):
         elif self._drawing and self._poly_pts:
             self._update_rubber(sp)
         super().mouseMoveEvent(ev)
+
+    def leaveEvent(self, ev):
+        self.hover_moved.emit(-1.0, -1.0)
+        super().leaveEvent(ev)
 
     def mouseReleaseEvent(self, ev):
         if self._pan_start is not None and ev.button() in (
@@ -1411,7 +1728,7 @@ class ImageView(QGraphicsView):
             except:
                 pass
             self._rubber = None
-        pen = QPen(QColor("#ffffff"), 1.0, Qt.DashLine)
+        pen = QPen(QColor("#ff3333"), 1.5, Qt.DashLine)
         pen.setCosmetic(True)
         path = QPainterPath()
         if self._tool in (ROI_POLYGON, ROI_EXCLUDE):
@@ -1623,6 +1940,8 @@ class ImageView(QGraphicsView):
 # ── XADViewer ─────────────────────────────────────────────────────────────────
 class XADViewer(QWidget):
     roi_added = pyqtSignal(object)
+    # Emits a short string for the status bar describing the value under the cursor
+    hover_value_changed = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1639,20 +1958,27 @@ class XADViewer(QWidget):
         self._ww = 400.0
         self._gauss = True
         self._per_slice = False
+        self._phantom_mode = False
         self._tool = ROI_POLYGON
         self._overlay_opacity = 0.6
         self._color_cycle = cycle(DEFAULT_COLORS)
         self._next_color = next(self._color_cycle)
         self._rois = []
+        self._segmentations = []
+        self._active_segmentation = None
+        self._use_segmentation_for_xad = False
         self._roi_ct_outlines = {}
         self._roi_scat_outlines = {}
         self._roi_ct_pixels = {}
         self._roi_scat_scatter = {}
+        self._roi_scat_centers = {}
         self._mat_items: dict[str, MaterialPointItem] = {}
-        self._mat_colors: dict[str, str] = {}   # name -> color string for legend
+        self._visible_materials: dict[str, Material] = {}
+        self._mat_colors: dict[str, str] = {}  # name -> color string for legend
         self._mat_legend: MaterialLegendItem | None = None
         self._fit_lines: dict = {}
         self._mixture_lines: dict = {}
+        self._visible_mixtures: dict[str, tuple[Material, Material, str]] = {}
         self._fit_line_labels: dict = {}  # label -> QGraphicsItem text label
         self._mixture_line_labels: dict = {}  # name  -> QGraphicsItem text label
         self._active_pixel_rois: dict[tuple[str, str], ROI] = {}
@@ -1662,8 +1988,9 @@ class XADViewer(QWidget):
         self._kr = 80
         self._excl_rois = []
         self._excl_outlines = []
-        self._label_hi = "HUhi"
-        self._label_lo = "HUlo"
+        self._label_hi = "High"
+        self._label_lo = "Low"
+        self._roi_counter = 0  # per-viewer counter for ROI labels
         self._build_ui()
 
     def _xad_x_label(self):
@@ -1672,12 +1999,11 @@ class XADViewer(QWidget):
     def _xad_y_label(self):
         return "HUpe"
 
-    # FIX #1: hi on x, lo on y
     def _raw_x_label(self):
-        return f"HU_hi ({self._label_hi})"
+        return f"HU @ {self._label_hi}"
 
     def _raw_y_label(self):
-        return f"HU_lo ({self._label_lo})"
+        return f"HU @ {self._label_lo}"
 
     def _current_histo(self) -> ScatterHistogram:
         return self._histo_xad if self._space == SPACE_XAD else self._histo_raw
@@ -1752,6 +2078,8 @@ class XADViewer(QWidget):
         self.ct_view.pixels_finished.connect(self._on_ct_pixels)
         self.scat_view.roi_finished.connect(self._on_scat_roi)
         self.scat_view.pixels_finished.connect(self._on_scat_pixels)
+        self.ct_view.hover_moved.connect(self._on_ct_hover)
+        self.scat_view.hover_moved.connect(self._on_scat_hover)
 
         self.colorbar = CTColorBar()
         self.colorbar.window_changed.connect(self._on_colorbar_window)
@@ -1776,6 +2104,65 @@ class XADViewer(QWidget):
         self._ww = ww
         self.ct_view.set_ct_window(wc, ww)
         self._refresh_ct_image_only()
+
+    def _on_ct_hover(self, sx, sy):
+        """Translate scene (pixel) coordinates to CT array index and emit HU value."""
+        if sx < 0 or self._HUlo is None:
+            self.hover_value_changed.emit("")
+            return
+        vol = self._dv_ct.vol if self._dv_ct else self._HUlo
+        if vol is None:
+            self.hover_value_changed.emit("")
+            return
+        H, W, N = vol.shape
+        # Scene coords map directly to the displayed pixmap, which may be aspect-scaled.
+        # For axial view the pixmap has been scaled from (H, W) to (H*ax_aspect, W).
+        # We need to invert the aspect scaling to get the true array row.
+        asp = self._aspect_for_view()
+        if self._view == VIEW_AX:
+            col = int(sx)
+            row = int(sy / asp) if asp > 0 else int(sy)
+            if not (0 <= row < H and 0 <= col < W):
+                self.hover_value_changed.emit("")
+                return
+            sl = np.clip(self._sl, 0, N - 1)
+            hu = float(vol[row, col, sl])
+        elif self._view == VIEW_CO:
+            col = int(sx)
+            z_idx = int(sy / asp) if asp > 0 else int(sy)
+            row = np.clip(self._sl, 0, H - 1)
+            if not (0 <= col < W and 0 <= z_idx < N):
+                self.hover_value_changed.emit("")
+                return
+            hu = float(vol[row, col, z_idx])
+        else:  # sagittal
+            row = int(sx)
+            z_idx = int(sy / asp) if asp > 0 else int(sy)
+            col = np.clip(self._sl, 0, W - 1)
+            if not (0 <= row < H and 0 <= z_idx < N):
+                self.hover_value_changed.emit("")
+                return
+            hu = float(vol[row, col, z_idx])
+        self.hover_value_changed.emit(f"HU: {hu:.0f}")
+
+    def _on_scat_hover(self, sx, sy):
+        """Translate scene coordinates on the scatter histogram to data values."""
+        if sx < 0:
+            self.hover_value_changed.emit("")
+            return
+        h = self._current_histo()
+        if h.qimg is None:
+            self.hover_value_changed.emit("")
+            return
+        bw, bh = h.qimg.width(), h.qimg.height()
+        if self._space == SPACE_XAD:
+            hu_cs = h.px_to_x(sx, bw)
+            hu_pe = h.py_to_y(sy, bh)
+            self.hover_value_changed.emit(f"HU_cs: {hu_cs:.1f}   HU_pe: {hu_pe:.1f}")
+        else:
+            hu_hi = h.px_to_x(sx, bw)
+            hu_lo = h.py_to_y(sy, bh)
+            self.hover_value_changed.emit(f"HU_hi: {hu_hi:.1f}   HU_lo: {hu_lo:.1f}")
 
     def _wrap(self, view, title):
         w = QWidget()
@@ -1907,6 +2294,14 @@ class XADViewer(QWidget):
         if self._HUpe is not None:
             self._rebuild_scatter_bg()
 
+    def set_phantom_mode(self, on):
+        """When enabled, axial CT ROIs accumulate scatter points from all slices."""
+        if on == self._phantom_mode:
+            return
+        self._phantom_mode = on
+        if self._HUpe is not None:
+            self._refresh_roi_scatter()
+
     def set_overlay_opacity(self, opacity):
         self._overlay_opacity = opacity
         for d in (self._roi_ct_pixels, self._roi_scat_scatter):
@@ -1936,12 +2331,12 @@ class XADViewer(QWidget):
             hu_pe, hu_cs = mat.xad_point(self._kh, self._kl, self._kr)
             return hu_cs, hu_pe  # (x, y)
         else:
-            # FIX #1: x=HU_hi, y=HU_lo
             hu_hi, hu_lo = mat.raw_point(self._kh, self._kl)
             return hu_hi, hu_lo  # (x=hi, y=lo)
 
     def show_mixture_line(self, name, mat1, mat2, color="#ffd166"):
-        self.hide_mixture_line(name)
+        self._visible_mixtures[name] = (mat1, mat2, color)
+        self._remove_mixture_graphic(name)
         if self._current_histo().qimg is None:
             return
         try:
@@ -1957,12 +2352,17 @@ class XADViewer(QWidget):
         self._mixture_lines[name] = item
 
     def hide_mixture_line(self, name):
+        self._visible_mixtures.pop(name, None)
+        self._remove_mixture_graphic(name)
+
+    def _remove_mixture_graphic(self, name):
         item = self._mixture_lines.pop(name, None)
         if item:
             self.scat_view.remove_overlay(item)
         self._remove_line_label(self._mixture_line_labels, name)
 
     def clear_mixture_lines(self):
+        self._visible_mixtures.clear()
         for name in list(self._mixture_lines.keys()):
             self.hide_mixture_line(name)
 
@@ -2001,7 +2401,8 @@ class XADViewer(QWidget):
         self._remove_line_label(self._fit_line_labels, label)
 
     def show_material(self, mat: "Material"):
-        self._remove_mat_item(mat.name)
+        self._visible_materials[mat.name] = mat
+        self._remove_mat_graphic(mat.name)
         if self._current_histo().qimg is None:
             return
         try:
@@ -2022,14 +2423,28 @@ class XADViewer(QWidget):
         self._update_mat_legend()
 
     def hide_material(self, name):
+        self._visible_materials.pop(name, None)
         self._remove_mat_item(name)
 
     def _remove_mat_item(self, name):
+        self._remove_mat_graphic(name)
+        self._mat_colors.pop(name, None)
+        self._update_mat_legend()
+
+    def _remove_mat_graphic(self, name):
         item = self._mat_items.pop(name, None)
         if item:
             self.scat_view.remove_overlay(item)
-        self._mat_colors.pop(name, None)
-        self._update_mat_legend()
+
+    def _refresh_theoretical_overlays(self):
+        for name in list(self._mat_items.keys()):
+            self._remove_mat_graphic(name)
+        for name in list(self._mixture_lines.keys()):
+            self._remove_mixture_graphic(name)
+        for mat in list(self._visible_materials.values()):
+            self.show_material(mat)
+        for name, (mat1, mat2, color) in list(self._visible_mixtures.items()):
+            self.show_mixture_line(name, mat1, mat2, color=color)
 
     def _update_mat_legend(self):
         """Rebuild the top-right legend for all currently visible materials."""
@@ -2042,8 +2457,11 @@ class XADViewer(QWidget):
         h = self._current_histo()
         if h.qimg is None:
             return
-        entries = [(name, self._mat_colors[name]) for name in self._mat_items
-                   if name in self._mat_colors]
+        entries = [
+            (name, self._mat_colors[name])
+            for name in self._mat_items
+            if name in self._mat_colors
+        ]
         if not entries:
             return
         legend = MaterialLegendItem(entries, h.qimg.width(), h.qimg.height())
@@ -2056,6 +2474,7 @@ class XADViewer(QWidget):
             (self._roi_scat_outlines, self.scat_view),
             (self._roi_ct_pixels, self.ct_view),
             (self._roi_scat_scatter, self.scat_view),
+            (self._roi_scat_centers, self.scat_view),
         ):
             item = d.pop(roi, None)
             if item:
@@ -2075,6 +2494,7 @@ class XADViewer(QWidget):
             self._roi_scat_outlines,
             self._roi_ct_pixels,
             self._roi_scat_scatter,
+            self._roi_scat_centers,
         ):
             item = d.get(roi)
             if item:
@@ -2085,26 +2505,14 @@ class XADViewer(QWidget):
             self.remove_roi(roi)
         self._rois.clear()
         self._active_pixel_rois.clear()
+        for item in list(self._fit_lines.values()):
+            self.scat_view.remove_overlay(item)
         self._fit_lines.clear()
         for item in list(self._fit_line_labels.values()):
             self.scat_view.remove_overlay(item)
         self._fit_line_labels.clear()
         self._label_slots.clear()
-        ROI._counter = 1
-
-    def _grab_widget_png_base64(self, widget):
-        pix = widget.grab()
-        ba = QByteArray()
-        buf = QBuffer(ba)
-        buf.open(QIODevice.WriteOnly)
-        pix.save(buf, "PNG")
-        return base64.b64encode(bytes(ba)).decode("ascii")
-
-    def grab_state_images(self):
-        return {
-            "ct": self._grab_widget_png_base64(self.ct_view),
-            "scatter": self._grab_widget_png_base64(self.scat_view),
-        }
+        self._roi_counter = 0
 
     def save_figure(self, path, scale: int = 2):
         pm_ct = self.ct_view.grab()
@@ -2158,6 +2566,11 @@ class XADViewer(QWidget):
     def _rebuild_scatter_bg(self):
         sl = self._scatter_slice_idx() if self._per_slice else None
         excl = self._excl_data_coords()
+        seg_mask = (
+            self._active_segmentation.mask
+            if self._use_segmentation_for_xad and self._active_segmentation
+            else None
+        )
 
         if self._space == SPACE_XAD:
             if self._HUpe is None:
@@ -2168,10 +2581,11 @@ class XADViewer(QWidget):
                 self._gauss,
                 sl=sl,
                 excl_rois=excl if excl else None,
+                seg_mask=seg_mask,
             )
             h = self._histo_xad
         else:
-            # FIX #1: pass HUhi as first arg (→ x), HUlo as second (→ y)
+            # HUhi is x, HUlo is y
             if self._HUhi is None or self._HUlo is None:
                 return
             self._histo_raw.build(
@@ -2180,6 +2594,7 @@ class XADViewer(QWidget):
                 self._gauss,
                 sl=sl,
                 excl_rois=excl if excl else None,
+                seg_mask=seg_mask,
             )
             h = self._histo_raw
 
@@ -2189,6 +2604,7 @@ class XADViewer(QWidget):
         for roi in self._rois:
             if roi.source == "scatter":
                 roi.clear_cache()
+        self._refresh_theoretical_overlays()
         self._update_mat_legend()
 
     def _get_ct_arr(self, sl=None):
@@ -2221,6 +2637,109 @@ class XADViewer(QWidget):
         pm = apply_aspect_to_pixmap(u8, self._aspect_for_view())
         self.ct_view.set_pixmap(pm)
         self.colorbar.set_data(arr)
+        self._refresh_segmentation_overlays()
+
+    def _refresh_segmentation_overlays(self):
+        if self._HUlo is None and self._dv_ct is None:
+            return
+        sl = self._sl
+        asp = self._aspect_for_view()
+        for seg in list(self._segmentations):
+            mask2d = _get_segmentation_slice(seg.mask, self._view, sl)
+            # Resample to display resolution (nearest) *before* taking the contour,
+            # otherwise the 1-voxel outline is stretched into thick horizontal bands
+            # in coronal/sagittal views.
+            if mask2d is not None and mask2d.size and asp != 1.0:
+                new_h = max(1, int(round(mask2d.shape[0] * asp)))
+                rows = np.minimum(
+                    (np.arange(new_h) / asp).astype(int), mask2d.shape[0] - 1
+                )
+                mask2d = mask2d[rows]
+            if seg.overlay_item is None:
+                seg.overlay_item = QGraphicsPixmapItem()
+                seg.overlay_item.setZValue(4)
+                self.ct_view.add_overlay(seg.overlay_item)
+            seg.overlay_item.setPixmap(
+                _mask_slice_to_pixmap(mask2d, seg.color, seg.opacity)
+            )
+            seg.overlay_item.setVisible(seg.visible)
+            show_contour = seg.visible and (
+                seg.contour
+                or (self._use_segmentation_for_xad and seg is self._active_segmentation)
+            )
+            if show_contour:
+                contour = np.logical_xor(
+                    mask2d,
+                    binary_erosion(
+                        mask2d, structure=np.ones((3, 3), dtype=bool), border_value=0
+                    ),
+                )
+            else:
+                contour = None
+            if seg.contour_item is None and contour is not None:
+                seg.contour_item = QGraphicsPixmapItem()
+                seg.contour_item.setZValue(8)
+                self.ct_view.add_overlay(seg.contour_item)
+            if seg.contour_item is not None:
+                if contour is not None and np.any(contour):
+                    seg.contour_item.setPixmap(
+                        _mask_slice_to_pixmap(contour, seg.color, 1.0)
+                    )
+                    seg.contour_item.setVisible(True)
+                else:
+                    seg.contour_item.setVisible(False)
+
+    def add_segmentation(self, seg):
+        if seg in self._segmentations:
+            return
+        self._segmentations.append(seg)
+        self._refresh_segmentation_overlays()
+
+    def remove_segmentation(self, seg):
+        if seg in self._segmentations:
+            self._segmentations.remove(seg)
+        if seg.overlay_item is not None:
+            self.ct_view.remove_overlay(seg.overlay_item)
+            seg.overlay_item = None
+        if seg.contour_item is not None:
+            self.ct_view.remove_overlay(seg.contour_item)
+            seg.contour_item = None
+        if self._active_segmentation is seg:
+            self._active_segmentation = None
+        self._refresh_ct_image_only()
+
+    def set_segmentation_visibility(self, seg, visible):
+        seg.set_visible(visible)
+        if seg.overlay_item is not None:
+            seg.overlay_item.setVisible(visible)
+        if seg.contour_item is not None:
+            seg.contour_item.setVisible(visible and seg.contour)
+        self._refresh_segmentation_overlays()
+
+    def set_segmentation_color(self, seg, color):
+        seg.set_color(color)
+        self._refresh_segmentation_overlays()
+
+    def set_segmentation_opacity(self, seg, opacity):
+        seg.set_opacity(opacity)
+        if seg.overlay_item is not None:
+            seg.overlay_item.setOpacity(seg.opacity)
+        self._refresh_segmentation_overlays()
+
+    def set_segmentation_contour(self, seg, contour):
+        seg.set_contour(contour)
+        self._refresh_segmentation_overlays()
+
+    def set_active_segmentation(self, seg):
+        self._active_segmentation = seg
+        self._refresh_segmentation_overlays()
+        if self._use_segmentation_for_xad:
+            self._rebuild_scatter_bg()
+
+    def set_use_segmentation_for_xad(self, use):
+        self._use_segmentation_for_xad = bool(use)
+        self._rebuild_scatter_bg()
+        self._refresh_segmentation_overlays()
 
     def _slice_xyd(self, sl):
         """Return (x_flat, y_flat) for the current scatter space at axial slice sl."""
@@ -2233,8 +2752,7 @@ class XADViewer(QWidget):
                 pe[: PHILIPS_ROWS * W] = np.nan
             return cs, pe
         else:
-            # FIX #1: x=HU_hi, y=HU_lo
-            hi = self._HUhi[:, :, sl].copy().flatten()
+            hi =self._HUhi[:, :, sl].copy().flatten()
             lo = self._HUlo[:, :, sl].copy().flatten()
             if H > PHILIPS_ROWS:
                 hi[: PHILIPS_ROWS * W] = np.nan
@@ -2244,12 +2762,12 @@ class XADViewer(QWidget):
     def _vol_x_at(self, row, col, a_sl):
         if self._space == SPACE_XAD:
             return float(self._HUcs[row, col, a_sl])
-        return float(self._HUhi[row, col, a_sl])  # FIX #1: x=hi
+        return float(self._HUhi[row, col, a_sl])
 
     def _vol_y_at(self, row, col, a_sl):
         if self._space == SPACE_XAD:
             return float(self._HUpe[row, col, a_sl])
-        return float(self._HUlo[row, col, a_sl])  # FIX #1: y=lo
+        return float(self._HUlo[row, col, a_sl])
 
     def _refresh_roi_overlays_for_view(self):
         for roi in self._rois:
@@ -2275,6 +2793,7 @@ class XADViewer(QWidget):
         for roi in self._rois:
             for d, view in (
                 (self._roi_scat_scatter, self.scat_view),
+                (self._roi_scat_centers, self.scat_view),
                 (self._roi_ct_pixels, self.ct_view),
             ):
                 item = d.pop(roi, None)
@@ -2286,17 +2805,41 @@ class XADViewer(QWidget):
                 self._refresh_pixel_roi_overlays(roi)
                 continue
             if roi.source == "ct":
-                xs, ys = self._ct_roi_to_scat_pts(roi, sl)
+                if (
+                    self._phantom_mode
+                    and self._view == VIEW_AX
+                    and self._HUcs is not None
+                ):
+                    H, W, N = self._HUcs.shape
+                    all_xs, all_ys = [], []
+                    for a_sl in range(N):
+                        xsl, ysl = self._ct_roi_to_scat_pts(roi, a_sl)
+                        if len(xsl):
+                            all_xs.append(xsl)
+                            all_ys.append(ysl)
+                    xs = np.concatenate(all_xs) if all_xs else np.array([])
+                    ys = np.concatenate(all_ys) if all_ys else np.array([])
+                else:
+                    xs, ys = self._ct_roi_to_scat_pts(roi, sl)
                 if len(xs):
                     item = self._make_scat_scatter(xs, ys, roi.color)
                     self.scat_view.add_overlay(item)
                     self._roi_scat_scatter[roi] = item
+                    center = self._make_scat_center(xs, ys)
+                    if center is not None:
+                        self.scat_view.add_overlay(center)
+                        self._roi_scat_centers[roi] = center
             else:
                 xi, yi = self._scat_roi_to_ct_pts(roi, sl)
                 if len(xi):
-                    item = self._make_ct_pixels(xi, yi, roi.color)
+                    item = self._make_ct_pixels(xi, yi, roi.color, stretch=True)
                     self.ct_view.add_overlay(item)
                     self._roi_ct_pixels[roi] = item
+                xs, ys, _, _ = self.get_scat_pts_for_rois([roi])
+                center = self._make_scat_center(xs, ys)
+                if center is not None:
+                    self.scat_view.add_overlay(center)
+                    self._roi_scat_centers[roi] = center
 
     def _pm_to_vol_coords_co(self, v):
         dv = self._active_dv()
@@ -2546,14 +3089,32 @@ class XADViewer(QWidget):
         item = PixelOverlayItem(px, py, color, self._overlay_opacity)
         return item
 
-    def _make_ct_pixels(self, xi, yi, color):
-        return PixelOverlayItem(xi, yi, color, self._overlay_opacity)
+    def _make_scat_center(self, xs, ys):
+        if self._current_histo().qimg is None or len(xs) == 0:
+            return None
+        x = float(np.mean(np.asarray(xs, dtype=np.float64)))
+        y = float(np.mean(np.asarray(ys, dtype=np.float64)))
+        if not (np.isfinite(x) and np.isfinite(y)):
+            return None
+        px, py = self._data_to_px(x, y)
+        return ScatterCenterItem(px, py)
+
+    def _make_ct_pixels(self, xi, yi, color, stretch=False):
+        # stretch=True: (xi, yi) are voxel indices mapped to display rows via the
+        # view aspect, so each pixel must be drawn as tall as one voxel.
+        return PixelOverlayItem(
+            xi, yi, color, self._overlay_opacity,
+            row_h=self._aspect_for_view() if stretch else 1.0,
+        )
 
     def _merged_pixels(self, old_pixels, new_pixels):
         if old_pixels is None or len(old_pixels) == 0:
             return np.asarray(new_pixels, dtype=np.int32)
         merged = np.vstack(
-            [np.asarray(old_pixels, dtype=np.int32), np.asarray(new_pixels, dtype=np.int32)]
+            [
+                np.asarray(old_pixels, dtype=np.int32),
+                np.asarray(new_pixels, dtype=np.int32),
+            ]
         )
         return np.unique(merged, axis=0).astype(np.int32)
 
@@ -2563,7 +3124,7 @@ class XADViewer(QWidget):
             roi = self._active_pixel_rois.get(key)
             created = roi is None or roi not in self._rois
             if created:
-                roi = ROI(source, ROI_PIXEL, self._new_color(), self._view)
+                roi = self._new_roi(source, ROI_PIXEL, self._new_color(), self._view)
                 roi.pixels = np.asarray(pixels, dtype=np.int32)
                 self._rois.append(roi)
                 self._active_pixel_rois[key] = roi
@@ -2598,13 +3159,17 @@ class XADViewer(QWidget):
                 item = self._make_scat_scatter(xs, ys, roi.color)
                 self.scat_view.add_overlay(item)
                 self._roi_scat_scatter[roi] = item
+                center = self._make_scat_center(xs, ys)
+                if center is not None:
+                    self.scat_view.add_overlay(center)
+                    self._roi_scat_centers[roi] = center
         else:
             outline = ROIOutlineItem(roi.verts, roi.color)
             self.scat_view.add_overlay(outline)
             self._roi_scat_outlines[roi] = outline
             xi, yi = self._scat_roi_to_ct_pts(roi, self._sl)
             if len(xi):
-                item = self._make_ct_pixels(xi, yi, roi.color)
+                item = self._make_ct_pixels(xi, yi, roi.color, stretch=True)
                 self.ct_view.add_overlay(item)
                 self._roi_ct_pixels[roi] = item
         self.roi_added.emit(roi)
@@ -2615,6 +3180,7 @@ class XADViewer(QWidget):
             (self._roi_scat_outlines, self.scat_view),
             (self._roi_ct_pixels, self.ct_view),
             (self._roi_scat_scatter, self.scat_view),
+            (self._roi_scat_centers, self.scat_view),
         ):
             item = d.pop(roi, None)
             if item:
@@ -2628,6 +3194,10 @@ class XADViewer(QWidget):
                 scat_item = self._make_scat_scatter(xs, ys, roi.color)
                 self.scat_view.add_overlay(scat_item)
                 self._roi_scat_scatter[roi] = scat_item
+                center = self._make_scat_center(xs, ys)
+                if center is not None:
+                    self.scat_view.add_overlay(center)
+                    self._roi_scat_centers[roi] = center
         else:
             item = PixelOverlayItem(
                 roi.pixels[:, 0], roi.pixels[:, 1], roi.color, self._overlay_opacity
@@ -2636,7 +3206,7 @@ class XADViewer(QWidget):
             self._roi_scat_outlines[roi] = item
             xi, yi = self._scat_roi_to_ct_pts(roi, self._sl)
             if len(xi):
-                ct_item = self._make_ct_pixels(xi, yi, roi.color)
+                ct_item = self._make_ct_pixels(xi, yi, roi.color, stretch=True)
                 self.ct_view.add_overlay(ct_item)
                 self._roi_ct_pixels[roi] = ct_item
 
@@ -2645,11 +3215,16 @@ class XADViewer(QWidget):
         self._next_color = next(self._color_cycle)
         return c
 
+    def _new_roi(self, source, kind, color, view):
+        """Create a ROI with a per-viewer auto-incrementing label counter."""
+        self._roi_counter += 1
+        return ROI(source, kind, color, view, counter=self._roi_counter)
+
     def _on_ct_roi(self, verts):
         if self._HUlo is None:
             return
         color = self._new_color()
-        roi = ROI("ct", self._tool, color, self._view)
+        roi = self._new_roi("ct", self._tool, color, self._view)
         roi.verts = verts
         self._rois.append(roi)
         outline = ROIOutlineItem(verts, color)
@@ -2660,6 +3235,10 @@ class XADViewer(QWidget):
             item = self._make_scat_scatter(xs, ys, color)
             self.scat_view.add_overlay(item)
             self._roi_scat_scatter[roi] = item
+            center = self._make_scat_center(xs, ys)
+            if center is not None:
+                self.scat_view.add_overlay(center)
+                self._roi_scat_centers[roi] = center
         self.roi_added.emit(roi)
 
     def _on_ct_pixels(self, pixels):
@@ -2685,7 +3264,7 @@ class XADViewer(QWidget):
                 self.set_tool(getattr(mw, "_prev_tool", ROI_POLYGON))
             return
         color = self._new_color()
-        roi = ROI("scatter", self._tool, color, self._view)
+        roi = self._new_roi("scatter", self._tool, color, self._view)
         roi.verts = verts
         self._rois.append(roi)
         outline = ROIOutlineItem(verts, color)
@@ -2693,9 +3272,14 @@ class XADViewer(QWidget):
         self._roi_scat_outlines[roi] = outline
         xi, yi = self._scat_roi_to_ct_pts(roi, self._sl)
         if len(xi):
-            item = self._make_ct_pixels(xi, yi, color)
+            item = self._make_ct_pixels(xi, yi, color, stretch=True)
             self.ct_view.add_overlay(item)
             self._roi_ct_pixels[roi] = item
+        xs, ys, _, _ = self.get_scat_pts_for_rois([roi])
+        center = self._make_scat_center(xs, ys)
+        if center is not None:
+            self.scat_view.add_overlay(center)
+            self._roi_scat_centers[roi] = center
         self.roi_added.emit(roi)
 
     def _on_scat_pixels(self, pixels):
@@ -2759,7 +3343,6 @@ class XADViewer(QWidget):
             return np.concatenate(all_x), np.concatenate(all_y), per_x, per_y
         return np.array([]), np.array([]), [], []
 
-
 # ── FIT #4: Multi-ROI fit results panel ──────────────────────────────────────
 class FitResultsPanel(QWidget):
     fit_computed = pyqtSignal(
@@ -2775,6 +3358,9 @@ class FitResultsPanel(QWidget):
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.addWidget(QLabel("Linear Fits"))
+        self.chk_origin = QCheckBox("Fit through origin")
+        self.chk_origin.setToolTip("Force the fit line through (0,0).")
+        top.addWidget(self.chk_origin)
         top.addStretch()
         self.btn_clear = QPushButton("Clear All")
         self.btn_clear.setFixedWidth(60)
@@ -2783,7 +3369,7 @@ class FitResultsPanel(QWidget):
         lay.addLayout(top)
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
-            ["ROIs", "Slope", "Intercept", "R²", "N", ""]
+            ["ROIs", "Slope", "Intercept", "R2", "N", ""]
         )
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Stretch)
@@ -2807,6 +3393,7 @@ class FitResultsPanel(QWidget):
         color="#ffffff",
         xs_per_roi=None,
         ys_per_roi=None,
+        through_origin=False,
     ):
         """Compute and display a pooled within-group fit.
 
@@ -2815,6 +3402,8 @@ class FitResultsPanel(QWidget):
         centroid is subtracted before pooling, so between-cluster spread does
         not bias the slope.  The intercept is then the grand mean intercept.
         Falls back to ordinary OLS when only one ROI is selected.
+
+        When through_origin=True, the intercept is forced to 0.
         """
         if len(xs_combined) < 2:
             self.remove_fit(fit_label)
@@ -2823,7 +3412,16 @@ class FitResultsPanel(QWidget):
         x_all = np.array(xs_combined, dtype=np.float64)
         y_all = np.array(ys_combined, dtype=np.float64)
 
-        if xs_per_roi is not None and len(xs_per_roi) > 1:
+        if through_origin:
+            slope = np.sum(x_all * y_all) / np.sum(x_all * x_all)
+            intercept = 0.0
+            y_pred = slope * x_all
+            sst = ((y_all - y_all.mean()) ** 2).sum()
+            sse = ((y_all - y_pred) ** 2).sum()
+            r2 = 1 - sse / sst if sst > 0 else 1.0
+            n = len(x_all)
+            x_lo = 0.0
+        elif xs_per_roi is not None and len(xs_per_roi) > 1:
             # Fit through the centroid of each ROI cluster
             nonempty = [
                 (xr, yr)
@@ -2838,22 +3436,27 @@ class FitResultsPanel(QWidget):
                 slope = ((cx - cxm) * (cy - cym)).sum() / ssxx if ssxx > 0 else 0.0
                 intercept = cym - slope * cxm
             else:
-                # Fallback to ordinary OLS on all points
                 xm, ym = x_all.mean(), y_all.mean()
                 ssxx = ((x_all - xm) ** 2).sum()
                 slope = ((x_all - xm) * (y_all - ym)).sum() / ssxx if ssxx > 0 else 0.0
                 intercept = ym - slope * xm
+            y_pred = slope * x_all + intercept
+            sst = ((y_all - y_all.mean()) ** 2).sum()
+            sse = ((y_all - y_pred) ** 2).sum()
+            r2 = 1 - sse / sst if sst > 0 else 1.0
+            n = len(x_all)
+            x_lo = float(x_all.min())
         else:
             xm, ym = x_all.mean(), y_all.mean()
             ssxx = ((x_all - xm) ** 2).sum()
             slope = ((x_all - xm) * (y_all - ym)).sum() / ssxx if ssxx > 0 else 0.0
             intercept = ym - slope * xm
-
-        y_pred = slope * x_all + intercept
-        sst = ((y_all - y_all.mean()) ** 2).sum()
-        sse = ((y_all - y_pred) ** 2).sum()
-        r2 = 1 - sse / sst if sst > 0 else 1.0
-        n = len(x_all)
+            y_pred = slope * x_all + intercept
+            sst = ((y_all - y_all.mean()) ** 2).sum()
+            sse = ((y_all - y_pred) ** 2).sum()
+            r2 = 1 - sse / sst if sst > 0 else 1.0
+            n = len(x_all)
+            x_lo = float(x_all.min())
 
         roi_names = " + ".join(r.label for r in rois)
         if fit_label in self._rows:
@@ -2881,7 +3484,7 @@ class FitResultsPanel(QWidget):
         btn_x.clicked.connect(lambda _, fl=fit_label: self.fit_removed.emit(fl))
         self.table.setCellWidget(r, 5, btn_x)
         self.fit_computed.emit(
-            fit_label, slope, intercept, float(x_all.min()), float(x_all.max()), color
+            fit_label, slope, intercept, x_lo, float(x_all.max()), color
         )
 
     def remove_fit(self, fit_label: str):
@@ -3011,7 +3614,6 @@ class ROIPanel(QWidget):
     color_changed = pyqtSignal(object, str)
     label_changed = pyqtSignal(object, str)
     delete_clicked = pyqtSignal(object)
-    # FIX #4: multi-ROI fit signal
     fit_requested = pyqtSignal(list)  # list of ROI objects
 
     def __init__(self, parent=None):
@@ -3081,78 +3683,78 @@ class MaterialsTab(QWidget):
     # Materials not listed here fall into "Other"
     _CATEGORIES = {
         # Metals
-        "Stainless_Steel_(316L)":      "Metals",
-        "Titanium":                    "Metals",
-        "Gadolinium":                  "Metals",
-        "Calcium":                     "Metals",
-        "Iodine":                      "Contrast Agents",
-        "Iodine_solution_(5_mg-mL)":   "Contrast Agents",
-        "Barium_Sulfate":              "Contrast Agents",
+        "Stainless_Steel_(316L)": "Metals",
+        "Titanium": "Metals",
+        "Gadolinium": "Metals",
+        "Calcium": "Metals",
+        "Iodine": "Contrast Agents",
+        "Iodine_solution_(5_mg-mL)": "Contrast Agents",
+        "Barium_Sulfate": "Contrast Agents",
         # Biological — ICRU-44 tissues
-        "Adipose_Tissue_(ICRU-44)":    "Tissues (ICRU-44)",
-        "Blood_(ICRU-44)":             "Tissues (ICRU-44)",
-        "Brain_(ICRU-44)":             "Tissues (ICRU-44)",
-        "Breast_Tissue_(ICRU-44)":     "Tissues (ICRU-44)",
-        "Cartilage_(ICRU-44)":         "Tissues (ICRU-44)",
+        "Adipose_Tissue_(ICRU-44)": "Tissues (ICRU-44)",
+        "Blood_(ICRU-44)": "Tissues (ICRU-44)",
+        "Brain_(ICRU-44)": "Tissues (ICRU-44)",
+        "Breast_Tissue_(ICRU-44)": "Tissues (ICRU-44)",
+        "Cartilage_(ICRU-44)": "Tissues (ICRU-44)",
         "Connective_Tissue_(ICRU-44)": "Tissues (ICRU-44)",
-        "Cortical_Bone_(ICRU-44)":     "Tissues (ICRU-44)",
-        "Eye_Lens_(ICRU-44)":          "Tissues (ICRU-44)",
+        "Cortical_Bone_(ICRU-44)": "Tissues (ICRU-44)",
+        "Eye_Lens_(ICRU-44)": "Tissues (ICRU-44)",
         "Gall_Bladder_Bile_(ICRU-44)": "Tissues (ICRU-44)",
-        "GI_Tract_(ICRU-44)":          "Tissues (ICRU-44)",
-        "Heart_(ICRU-44)":             "Tissues (ICRU-44)",
-        "Kidney_(ICRU-44)":            "Tissues (ICRU-44)",
-        "Liver_(ICRU-44)":             "Tissues (ICRU-44)",
-        "Lung_(Deflated,_ICRU-44)":    "Tissues (ICRU-44)",
-        "Lung_(Inflated,_ICRU-44)":    "Tissues (ICRU-44)",
-        "Muscle_Cardiac_(ICRU-44)":    "Tissues (ICRU-44)",
-        "Muscle_Skeletal_(ICRU-44)":   "Tissues (ICRU-44)",
-        "Ovary_(ICRU-44)":             "Tissues (ICRU-44)",
-        "Pancreas_(ICRU-44)":          "Tissues (ICRU-44)",
-        "Prostate_(ICRU-44)":          "Tissues (ICRU-44)",
-        "Red_Marrow_(ICRU-44)":        "Tissues (ICRU-44)",
-        "Skin_(ICRU-44)":              "Tissues (ICRU-44)",
-        "Soft_Tissue_(ICRU-44)":       "Tissues (ICRU-44)",
-        "Spleen_(ICRU-44)":            "Tissues (ICRU-44)",
-        "Spongiosa_(ICRU-44)":         "Tissues (ICRU-44)",
-        "Testis_(ICRU-44)":            "Tissues (ICRU-44)",
-        "Thyroid_(ICRU-44)":           "Tissues (ICRU-44)",
-        "Trabecular_Bone_(ICRU-44)":   "Tissues (ICRU-44)",
-        "Yellow_Marrow_(ICRU-44)":     "Tissues (ICRU-44)",
+        "GI_Tract_(ICRU-44)": "Tissues (ICRU-44)",
+        "Heart_(ICRU-44)": "Tissues (ICRU-44)",
+        "Kidney_(ICRU-44)": "Tissues (ICRU-44)",
+        "Liver_(ICRU-44)": "Tissues (ICRU-44)",
+        "Lung_(Deflated,_ICRU-44)": "Tissues (ICRU-44)",
+        "Lung_(Inflated,_ICRU-44)": "Tissues (ICRU-44)",
+        "Muscle_Cardiac_(ICRU-44)": "Tissues (ICRU-44)",
+        "Muscle_Skeletal_(ICRU-44)": "Tissues (ICRU-44)",
+        "Ovary_(ICRU-44)": "Tissues (ICRU-44)",
+        "Pancreas_(ICRU-44)": "Tissues (ICRU-44)",
+        "Prostate_(ICRU-44)": "Tissues (ICRU-44)",
+        "Red_Marrow_(ICRU-44)": "Tissues (ICRU-44)",
+        "Skin_(ICRU-44)": "Tissues (ICRU-44)",
+        "Soft_Tissue_(ICRU-44)": "Tissues (ICRU-44)",
+        "Spleen_(ICRU-44)": "Tissues (ICRU-44)",
+        "Spongiosa_(ICRU-44)": "Tissues (ICRU-44)",
+        "Testis_(ICRU-44)": "Tissues (ICRU-44)",
+        "Thyroid_(ICRU-44)": "Tissues (ICRU-44)",
+        "Trabecular_Bone_(ICRU-44)": "Tissues (ICRU-44)",
+        "Yellow_Marrow_(ICRU-44)": "Tissues (ICRU-44)",
         # Generic / reference tissues
-        "Soft Tissue":                 "Tissues (Generic)",
-        "Soft_Tissue":                 "Tissues (Generic)",
-        "Water":                       "Tissues (Generic)",
-        "Blood":                       "Tissues (Generic)",
+        "Soft Tissue": "Tissues (Generic)",
+        "Soft_Tissue": "Tissues (Generic)",
+        "Water": "Tissues (Generic)",
+        "Blood": "Tissues (Generic)",
         # Fluids & solutions
-        "Saline_(0.9%)":               "Fluids & Solutions",
-        "Glycerol":                    "Fluids & Solutions",
-        "Ethanol":                     "Fluids & Solutions",
-        "Acetic_Acid":                 "Fluids & Solutions",
-        "Oleic_Acid":                  "Fluids & Solutions",
-        "Triglyceride_(average)":      "Fluids & Solutions",
-        "Urine_(ICRU-44)":             "Fluids & Solutions",
+        "Saline_(0.9%)": "Fluids & Solutions",
+        "Glycerol": "Fluids & Solutions",
+        "Ethanol": "Fluids & Solutions",
+        "Acetic_Acid": "Fluids & Solutions",
+        "Oleic_Acid": "Fluids & Solutions",
+        "Triglyceride_(average)": "Fluids & Solutions",
+        "Urine_(ICRU-44)": "Fluids & Solutions",
         # Minerals & Salts / Kidney stones
-        "Hydroxyapatite":              "Minerals & Salts",
-        "Calcium_Carbonate":           "Minerals & Salts",
-        "Calcium_Chloride":            "Minerals & Salts",
-        "Calcium_Oxalate":             "Kidney Stones",
-        "Calcium_Phosphate":           "Kidney Stones",
-        "Cystine":                     "Kidney Stones",
-        "Uric_Acid":                   "Kidney Stones",
-        "Struvite":                    "Kidney Stones",
+        "Hydroxyapatite": "Minerals & Salts",
+        "Calcium_Carbonate": "Minerals & Salts",
+        "Calcium_Chloride": "Minerals & Salts",
+        "Calcium_Oxalate": "Kidney Stones",
+        "Calcium_Phosphate": "Kidney Stones",
+        "Cystine": "Kidney Stones",
+        "Uric_Acid": "Kidney Stones",
+        "Struvite": "Kidney Stones",
         # Phantoms & Plastics
-        "PMMA":                        "Phantoms & Plastics",
-        "PMMA_(Acrylic)":              "Phantoms & Plastics",
-        "Polyethylene":                "Phantoms & Plastics",
-        "Polystyrene":                 "Phantoms & Plastics",
-        "Nylon_(type_6-6)":            "Phantoms & Plastics",
-        "Lexan_Polycarbonate":         "Phantoms & Plastics",
-        "PTFE_(Teflon)":               "Phantoms & Plastics",
-        "Teflon":                      "Phantoms & Plastics",
-        "Silicone_rubber":             "Phantoms & Plastics",
+        "PMMA": "Phantoms & Plastics",
+        "PMMA_(Acrylic)": "Phantoms & Plastics",
+        "Polyethylene": "Phantoms & Plastics",
+        "Polystyrene": "Phantoms & Plastics",
+        "Nylon_(type_6-6)": "Phantoms & Plastics",
+        "Lexan_Polycarbonate": "Phantoms & Plastics",
+        "PTFE_(Teflon)": "Phantoms & Plastics",
+        "Teflon": "Phantoms & Plastics",
+        "Silicone_rubber": "Phantoms & Plastics",
         # Gases / cryogenic
-        "Air_(dry)":                   "Gases",
-        "Ice":                         "Gases",
+        "Air_(dry)": "Gases",
+        "Ice": "Gases",
     }
 
     # ── preferred display order for category headers ──────────────────────────
@@ -3455,7 +4057,9 @@ class MixturesTab(QWidget):
             label = disp_name if available else f"{disp_name}  ⚠ load {m1} + {m2}"
             item = QListWidgetItem(label)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            should_check = checked.get(disp_name, False) or disp_name == self._auto_check_pair
+            should_check = (
+                checked.get(disp_name, False) or disp_name == self._auto_check_pair
+            )
             item.setCheckState(Qt.Checked if should_check else Qt.Unchecked)
             item.setData(Qt.UserRole, (disp_name, m1, m2))
             if not available:
@@ -3516,11 +4120,13 @@ class MixturesTab(QWidget):
             data = item.data(Qt.UserRole)
             if data is None:
                 continue
-            item.setCheckState(Qt.Checked if tuple(data) in normalized else Qt.Unchecked)
+            item.setCheckState(
+                Qt.Checked if tuple(data) in normalized else Qt.Unchecked
+            )
         self._list.blockSignals(False)
 
 
-# ── FIX #2: Metadata tab — robust DICOM tag parsing ──────────────────────────
+# ── Metadata tab ─────────────────────────────────────────────────────────────
 class MetadataTab(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3613,9 +4219,15 @@ class MetadataTab(QWidget):
         dcm_files = read_dicom_path(entry.folder)
         if not dcm_files:
             raise ValueError("No DICOM files found.")
-        # FIX #2: use force=True + specific_tags=None to tolerate malformed tags,
-        # then iterate with try/except per element to skip broken ones.
-        # pydicom 3.x: demote tag-parsing errors to warnings for the duration of this read
+
+        # Tolerate malformed DICOM tags during the read.
+        # pydicom 3.x uses settings.reading_validation_mode;
+        # pydicom 2.x uses config.convert_wrong_values_to_UN.
+        # We detect which API is present and restore the original value afterwards.
+        _dcm_settings = None
+        _prev_mode = None
+        _prev_wrong = None
+
         try:
             from pydicom.config import settings as _dcm_settings
             from pydicom.validation import DicomValidationMode as _DVM
@@ -3623,19 +4235,25 @@ class MetadataTab(QWidget):
             _prev_mode = _dcm_settings.reading_validation_mode
             _dcm_settings.reading_validation_mode = _DVM.WARN
         except Exception:
-            _prev_mode = None
-            _dcm_settings = None
-            import pydicom
+            # pydicom 2.x fallback
+            try:
+                import pydicom as _pydicom_mod
 
-            _prev_wrong = pydicom.config.convert_wrong_values_to_UN
-            pydicom.config.convert_wrong_values_to_UN = True
+                _prev_wrong = _pydicom_mod.config.convert_wrong_values_to_UN
+                _pydicom_mod.config.convert_wrong_values_to_UN = True
+            except Exception:
+                pass
 
         try:
             ds = dcm.dcmread(dcm_files[0], stop_before_pixels=True, force=True)
         finally:
-            pydicom.config.convert_wrong_values_to_UN = _prev_wrong  # restore
+            # Restore whichever setting we changed
             if _dcm_settings is not None and _prev_mode is not None:
                 _dcm_settings.reading_validation_mode = _prev_mode
+            elif _prev_wrong is not None:
+                import pydicom as _pydicom_mod
+
+                _pydicom_mod.config.convert_wrong_values_to_UN = _prev_wrong
         self._metadata_dict = {}
         for elem in ds:
             try:
@@ -3720,19 +4338,21 @@ class MetadataTab(QWidget):
             QMessageBox.critical(self, "Export Error", f"Failed to export: {e}")
 
 
-# ── FIX #3: FolderEntry with editable name ───────────────────────────────────
+# ── FolderEntry ──────────────────────────────────────────────────────────────
 class FolderEntry:
     def __init__(self, name, folder):
         self.name = name
         self.folder = folder
         self.role = "—"
         self._dv = None
+        self._lock = __import__("threading").Lock()
         self.slice_range = None  # None = all slices; (start, end) inclusive indices
 
-    def load(self):
-        if self._dv is None:
-            self._dv = read_volume(self.folder)
-        return self._dv
+    def load(self, rot=(0, 0, 0)):
+        with self._lock:
+            if self._dv is None:
+                self._dv = read_volume(self.folder)
+        return self._dv.rotated(rot)
 
     @property
     def n_slices(self):
@@ -3743,10 +4363,6 @@ COL_NAME, COL_FOLDER, COL_ROLE, COL_SLICES, COL_RANGE = 0, 1, 2, 3, 4
 _DICOM_FILTER = "DICOM (*.dcm)"
 _NIFTI_FILTER = "NIfTI (*.nii *.nii.gz)"
 _ALL_FILTER = "All supported (*.dcm *.nii *.nii.gz)"
-
-
-
-
 
 
 class SliceRangeDialog(QDialog):
@@ -3825,6 +4441,7 @@ class DataTab(QWidget):
         self.entries = []
         self._dv_ct = None
         self.ct_path = None
+        self.rotation = (0, 0, 0)  # quarter turns in the (Ax, Cor, Sag) plane
         self._build_ui()
 
     def _build_ui(self):
@@ -3861,7 +4478,7 @@ class DataTab(QWidget):
         hh.setSectionResizeMode(COL_SLICES, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(COL_RANGE, QHeaderView.ResizeToContents)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        # FIX #3: allow double-click editing of the Name column
+        # allow double-click editing of the Name column
         self.table.setEditTriggers(
             QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
         )
@@ -3870,20 +4487,58 @@ class DataTab(QWidget):
         lay.addWidget(self.table)
 
         kev_row = QHBoxLayout()
-        kev_row.addWidget(QLabel("High keV:"))
+        kev_row.addWidget(QLabel("High model keV:"))
         self.spin_kh = QSpinBox()
         self.spin_kh.setRange(10, 500)
-        self.spin_kh.setValue(200)
+        self.spin_kh.setValue(75)
+        self.spin_kh.setToolTip(
+            "Effective monoenergetic energy used for XAD decomposition and NIST material overlays. "
+            "For a conventional 140 kVp image this is not 140; use a scanner/phantom-calibrated "
+            "effective energy, often roughly 65-80 keV."
+        )
         kev_row.addWidget(self.spin_kh)
-        kev_row.addWidget(QLabel("Low keV:"))
+        kev_row.addWidget(QLabel("Low model keV:"))
         self.spin_kl = QSpinBox()
         self.spin_kl.setRange(10, 500)
         self.spin_kl.setValue(50)
+        self.spin_kl.setToolTip(
+            "Effective monoenergetic energy used for XAD decomposition and NIST material overlays. "
+            "For VMI images this can be the VMI keV only if that matches scanner calibration."
+        )
         kev_row.addWidget(self.spin_kl)
+        kev_row.addSpacing(16)
+        kev_row.addWidget(QLabel("Rotate:"))
+        self._rot_combos = []
+        for view in ALL_VIEWS:
+            kev_row.addWidget(QLabel(view))
+            cbo = QComboBox()
+            cbo.addItems(["0°", "90°", "180°", "270°"])
+            cbo.setToolTip(
+                f"Rotate all images (both energies, conventional CT and segmentations) "
+                f"counter-clockwise in the {view} view plane.\n"
+                "Press Compute again after changing this."
+            )
+            cbo.currentIndexChanged.connect(self._on_rotate)
+            kev_row.addWidget(cbo)
+            self._rot_combos.append(cbo)
         kev_row.addStretch()
         lay.addLayout(kev_row)
+
+        label_row = QHBoxLayout()
+        label_row.addWidget(QLabel("High RAW label:"))
+        self.ed_label_hi = QLineEdit()
+        self.ed_label_hi.setPlaceholderText("e.g. 140 kVp conventional")
+        label_row.addWidget(self.ed_label_hi)
+        label_row.addWidget(QLabel("Low RAW label:"))
+        self.ed_label_lo = QLineEdit()
+        self.ed_label_lo.setPlaceholderText("e.g. VMI mono 50")
+        label_row.addWidget(self.ed_label_lo)
+        lay.addLayout(label_row)
+
         note = QLabel(
-            "Add the two dual-energy sources. Tag one as high kv and one as low keV.\n"
+            "Add the two dual-energy sources. Tag one as high and one as low.\n"
+            "Model keV values drive XAD and NIST overlays. They are calibrated effective mono energies, not necessarily the scanner label: a 140 kVp conventional image is often around 65-80 keV effective, while VMI mono 50 may or may not behave like ideal 50 keV.\n"
+            "RAW labels only describe the displayed axes and do not change the physics.\n"
             "Accepted are: DICOM folder, single .dcm file, or nifty (.nii / .nii.gz).\n"
             "Slices are z-matched automatically. Optionally load a conventional image(s).\n"
             "You can rename the images to your liking."
@@ -3892,6 +4547,12 @@ class DataTab(QWidget):
         note.setStyleSheet("color:#888;")
         lay.addWidget(note)
 
+    def _on_rotate(self, _idx=None):
+        self.rotation = tuple(c.currentIndex() for c in self._rot_combos)
+        # The conventional CT is stored already rotated, so reload it.
+        if self.ct_path:
+            self._load_ct_path(self.ct_path)
+
     def _on_name_changed(self, item):
         if item.column() != COL_NAME:
             return
@@ -3899,6 +4560,11 @@ class DataTab(QWidget):
         if 0 <= r < len(self.entries):
             self.entries[r].name = item.text()
             self.roles_changed.emit()  # propagate to metadata tab etc.
+
+    def axis_labels(self):
+        hi = self.ed_label_hi.text().strip() or f"{self.spin_kh.value()} keV effective"
+        lo = self.ed_label_lo.text().strip() or f"{self.spin_kl.value()} keV effective"
+        return hi, lo
 
     def _on_add(self):
         folder = QFileDialog.getExistingDirectory(self, "Select DICOM folder")
@@ -4044,7 +4710,7 @@ class DataTab(QWidget):
         prog.setAutoClose(True)
         prog.setValue(0)
 
-        worker = LoadWorker(path)
+        worker = LoadWorker(path, self.rotation)
         _error = [None]
 
         def _on_done(vol):
@@ -4118,7 +4784,9 @@ class DataTab(QWidget):
         if not path:
             return
         if not os.path.exists(path):
-            QMessageBox.warning(self, "Load state", f"Conventional CT path not found: {path}")
+            QMessageBox.warning(
+                self, "Load state", f"Conventional CT path not found: {path}"
+            )
             return
         name = os.path.basename(path)
         prog = QProgressDialog(f"Loading Conv. CT: {name}…", None, 0, 0, self)
@@ -4128,7 +4796,7 @@ class DataTab(QWidget):
         prog.setAutoClose(True)
         prog.setValue(0)
 
-        worker = LoadWorker(path)
+        worker = LoadWorker(path, self.rotation)
         _error = [None]
 
         def _on_done(vol):
@@ -4154,42 +4822,170 @@ class DataTab(QWidget):
             QMessageBox.critical(self, "Load error", _error[0])
 
 
-class StateTab(QWidget):
-    save_state = pyqtSignal(str)
-    load_state = pyqtSignal()
+class SegmentationTab(QWidget):
+    load_paths = pyqtSignal(list)
+    segmentation_added = pyqtSignal(object)
+    segmentation_removed = pyqtSignal(object)
+    segmentation_visibility_changed = pyqtSignal(object, bool)
+    segmentation_color_changed = pyqtSignal(object, str)
+    segmentation_opacity_changed = pyqtSignal(object, float)
+    segmentation_contour_changed = pyqtSignal(object, bool)
+    segmentation_active_changed = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._segs = []
+        self._active_group = QButtonGroup(self)
+        self._active_group.setExclusive(True)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(8)
-        lay.addWidget(QLabel("Save and reopen named application states."))
-
-        form = QHBoxLayout()
-        form.addWidget(QLabel("State name:"))
-        self.ed_name = QLineEdit()
-        self.ed_name.setPlaceholderText("Enter state name")
-        form.addWidget(self.ed_name)
-        lay.addLayout(form)
+        lay.setSpacing(6)
 
         row = QHBoxLayout()
-        self.btn_save = QPushButton("Save State…")
-        self.btn_save.clicked.connect(self._on_save)
-        self.btn_load = QPushButton("Load State…")
-        self.btn_load.clicked.connect(lambda: self.load_state.emit())
-        row.addWidget(self.btn_save)
-        row.addWidget(self.btn_load)
+        btn_load = QPushButton("Load Segmentation…")
+        btn_load.clicked.connect(self._on_load)
+        row.addWidget(btn_load)
+        row.addStretch()
         lay.addLayout(row)
 
-        self.lbl_status = QLabel("Use Save State to write a JSON .xadstate file.")
-        self.lbl_status.setStyleSheet("color:#888;")
-        lay.addWidget(self.lbl_status)
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(
+            ["Name", "Use", "Visible", "Color", "Opacity", "Contour", ""]
+        )
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(4, QHeaderView.Stretch)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        lay.addWidget(self.table, stretch=1)
 
-    def _on_save(self):
-        self.save_state.emit(self.ed_name.text().strip())
+        note = QLabel(
+            "Load one or more NIfTI segmentation masks (.nii / .nii.gz). "
+            "Masks must be aligned to the current CT volume. "
+            "Select an active mask to restrict XAD to that region."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#888;")
+        lay.addWidget(note)
 
-    def set_status(self, text):
-        self.lbl_status.setText(text)
+    def _on_load(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Load segmentation masks",
+            "",
+            "NIfTI (*.nii *.nii.gz);;All Files (*)",
+        )
+        if paths:
+            self.load_paths.emit(paths)
+
+    def add_segmentation(self, seg):
+        if any(s is seg for s in self._segs):
+            return
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+
+        name_item = QTableWidgetItem(seg.name)
+        name_item.setData(Qt.UserRole, seg)
+        self.table.setItem(row, 0, name_item)
+
+        use_radio = QRadioButton()
+        use_radio.toggled.connect(
+            lambda checked, s=seg: (
+                self.segmentation_active_changed.emit(s) if checked else None
+            )
+        )
+        self._active_group.addButton(use_radio)
+        self.table.setCellWidget(row, 1, use_radio)
+
+        visible_cb = QCheckBox()
+        visible_cb.setChecked(seg.visible)
+        visible_cb.stateChanged.connect(
+            lambda state, s=seg: self.segmentation_visibility_changed.emit(
+                s, state == Qt.Checked
+            )
+        )
+        self.table.setCellWidget(row, 2, visible_cb)
+
+        color_btn = QPushButton()
+        color_btn.setFixedSize(24, 24)
+        color_btn.setStyleSheet(f"background:{seg.color};border:1px solid #444;")
+        color_btn.clicked.connect(
+            lambda checked, s=seg, b=color_btn: self._pick_color(s, b)
+        )
+        self.table.setCellWidget(row, 3, color_btn)
+
+        opacity_widget = QWidget()
+        opacity_layout = QHBoxLayout(opacity_widget)
+        opacity_layout.setContentsMargins(0, 0, 0, 0)
+        opacity_layout.setSpacing(4)
+        opacity_slider = QSlider(Qt.Horizontal)
+        opacity_slider.setRange(0, 100)
+        opacity_slider.setValue(int(seg.opacity * 100))
+        opacity_slider.setFixedWidth(90)
+        opacity_label = QLabel(f"{int(seg.opacity * 100)}%")
+        opacity_label.setFixedWidth(34)
+        opacity_slider.valueChanged.connect(
+            lambda val, s=seg, l=opacity_label: self._on_opacity_changed(s, val, l)
+        )
+        opacity_layout.addWidget(opacity_slider)
+        opacity_layout.addWidget(opacity_label)
+        self.table.setCellWidget(row, 4, opacity_widget)
+
+        contour_cb = QCheckBox()
+        contour_cb.setChecked(seg.contour)
+        contour_cb.stateChanged.connect(
+            lambda state, s=seg: self.segmentation_contour_changed.emit(
+                s, state == Qt.Checked
+            )
+        )
+        self.table.setCellWidget(row, 5, contour_cb)
+
+        delete_btn = QPushButton("Delete")
+        delete_btn.clicked.connect(lambda checked, s=seg: self._remove_segmentation(s))
+        self.table.setCellWidget(row, 6, delete_btn)
+
+        self._segs.append(seg)
+        self.segmentation_added.emit(seg)
+
+    def _pick_color(self, seg, button):
+        col = QColorDialog.getColor(
+            QColor(seg.color), self, "Select segmentation color"
+        )
+        if not col.isValid():
+            return
+        seg.set_color(col.name())
+        button.setStyleSheet(f"background:{seg.color};border:1px solid #444;")
+        self.segmentation_color_changed.emit(seg, seg.color)
+
+    def _on_opacity_changed(self, seg, val, label):
+        label.setText(f"{val}%")
+        self.segmentation_opacity_changed.emit(seg, val / 100.0)
+
+    def _remove_segmentation(self, seg):
+        self.segmentation_removed.emit(seg)
+        self._segs = [s for s in self._segs if s is not seg]
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item and item.data(Qt.UserRole) is seg:
+                rb = self.table.cellWidget(row, 1)
+                if rb:
+                    self._active_group.removeButton(rb)
+                self.table.removeRow(row)
+                break
+
+    def set_active_segmentation(self, seg):
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item and item.data(Qt.UserRole) is seg:
+                widget = self.table.cellWidget(row, 1)
+                if isinstance(widget, QRadioButton):
+                    widget.setChecked(True)
+                return
 
 
 # ── dark palette ──────────────────────────────────────────────────────────────
@@ -4247,7 +5043,7 @@ class MainWindow(QMainWindow):
         self._worker = None
         self._prev_tool = ROI_POLYGON
         self._fit_counter = 0  # incremented per multi-ROI fit
-        self._active_fits: dict = {}  # fit_label -> (rois, color)
+        self._active_fits: dict = {}  # fit_label -> (rois, color, through_origin)
         self._build_ui()
         self._build_menu()
 
@@ -4259,6 +5055,7 @@ class MainWindow(QMainWindow):
         """Prevent the window from leaving maximized state."""
         super().changeEvent(ev)
         from PyQt5.QtCore import QEvent
+
         if ev.type() == QEvent.WindowStateChange:
             if not (self.windowState() & Qt.WindowMaximized):
                 # Re-maximize on next event loop tick to avoid recursion
@@ -4266,17 +5063,12 @@ class MainWindow(QMainWindow):
 
     def _build_menu(self):
         from PyQt5.QtWidgets import QWidgetAction
+
         mb = self.menuBar()
         fm = mb.addMenu("File")
         a1 = QAction("Save Figure…", self, shortcut="Ctrl+S")
         a1.triggered.connect(self._save)
         fm.addAction(a1)
-        a2 = QAction("Save State…", self, shortcut="Ctrl+Shift+S")
-        a2.triggered.connect(self._on_save_state_action)
-        fm.addAction(a2)
-        a3 = QAction("Open State…", self)
-        a3.triggered.connect(self._on_load_state)
-        fm.addAction(a3)
         fm.addSeparator()
 
         # ── View menu: Space / WL / WW / Preset as inline widget actions ────
@@ -4410,6 +5202,22 @@ class MainWindow(QMainWindow):
         self.chk_per_slice.setChecked(False)
         self.chk_per_slice.stateChanged.connect(self._on_per_slice)
         top.addWidget(self.chk_per_slice)
+        self.chk_phantom = QCheckBox("Phantom Mode")
+        self.chk_phantom.setChecked(False)
+        self.chk_phantom.setToolTip(
+            "Phantom Mode: the current axial ROI is applied to every slice in the volume\n"
+            "and all resulting scatter points are shown at once in the XAD scatter space.\n"
+            "Use this to characterise a material across the full phantom volume."
+        )
+        self.chk_phantom.stateChanged.connect(self._on_phantom_mode)
+        top.addWidget(self.chk_phantom)
+        self.chk_use_seg = QCheckBox("Use Segmentation For XAD")
+        self.chk_use_seg.setChecked(False)
+        self.chk_use_seg.setToolTip(
+            "Restrict XAD histogram computations to the currently active segmentation mask."
+        )
+        self.chk_use_seg.stateChanged.connect(self._on_use_segmentation)
+        top.addWidget(self.chk_use_seg)
         top.addWidget(_vline())
         top.addWidget(QLabel("Overlay:"))
         self.slider_opacity = QSlider(Qt.Horizontal)
@@ -4443,6 +5251,7 @@ class MainWindow(QMainWindow):
 
         self.viewer = XADViewer()
         self.viewer.roi_added.connect(self._on_roi_added)
+        self.viewer.hover_value_changed.connect(self._on_hover_value)
         vl.addWidget(self.viewer, stretch=1)
 
         bot = QHBoxLayout()
@@ -4466,20 +5275,34 @@ class MainWindow(QMainWindow):
         self.slider.valueChanged.connect(self._on_slider)
         self.spin_sl.valueChanged.connect(self._on_spin)
 
-        self.state_tab = StateTab()
-        self.state_tab.save_state.connect(self._on_save_state)
-        self.state_tab.load_state.connect(self._on_load_state)
-        self.tabs.addTab(self.state_tab, "State")
-
         self.data_tab = DataTab()
         self.data_tab.roles_changed.connect(self._on_roles_changed)
-        self.data_tab.ct_loaded.connect(lambda dv: None)
         self.tabs.addTab(self.data_tab, "Data")
 
         self.mat_tab = MaterialsTab()
         self.mat_tab.show_material.connect(self._on_show_mat)
         self.mat_tab.hide_material.connect(self._on_hide_mat)
         self.tabs.addTab(self.mat_tab, "Materials")
+
+        self.seg_tab = SegmentationTab()
+        self.seg_tab.load_paths.connect(self._on_load_segmentation)
+        self.seg_tab.segmentation_removed.connect(self._on_segmentation_removed)
+        self.seg_tab.segmentation_visibility_changed.connect(
+            lambda seg, visible: self.viewer.set_segmentation_visibility(seg, visible)
+        )
+        self.seg_tab.segmentation_color_changed.connect(
+            lambda seg, c: self.viewer.set_segmentation_color(seg, c)
+        )
+        self.seg_tab.segmentation_opacity_changed.connect(
+            lambda seg, o: self.viewer.set_segmentation_opacity(seg, o)
+        )
+        self.seg_tab.segmentation_contour_changed.connect(
+            lambda seg, c: self.viewer.set_segmentation_contour(seg, c)
+        )
+        self.seg_tab.segmentation_active_changed.connect(
+            self._on_segmentation_active_changed
+        )
+        self.tabs.addTab(self.seg_tab, "Segmentation")
 
         self.mix_tab = MixturesTab()
         self.mat_tab.materials_changed.connect(self.mix_tab.set_materials)
@@ -4606,6 +5429,12 @@ class MainWindow(QMainWindow):
     def _on_per_slice(self):
         self.viewer.set_per_slice(self.chk_per_slice.isChecked())
 
+    def _on_phantom_mode(self):
+        self.viewer.set_phantom_mode(self.chk_phantom.isChecked())
+
+    def _on_use_segmentation(self, state):
+        self.viewer.set_use_segmentation_for_xad(state == Qt.Checked)
+
     def _on_opacity(self, val):
         self.lbl_opacity.setText(f"{val}%")
         self.viewer.set_overlay_opacity(val / 100.0)
@@ -4648,7 +5477,118 @@ class MainWindow(QMainWindow):
     def _on_roi_label_changed(self, roi, label):
         pass  # fit labels are independent strings now
 
-    # FIX #4: multi-ROI fit
+    def _compute_zeff(self, xs, ys):
+        """Estimate Zeff from HU_hi (xs) and HU_lo (ys) using NIST calibration.
+
+        For each pixel: R_i = (HU_lo + 1000) / (HU_hi + 1000)
+        Then: R = mean(R_i)
+
+        The exponent k is calibrated from cortical bone (Zeff ≈ 13.8) at the
+        current kV settings using NIST data:
+          k = log(13.8 / 7.42) / log(R_bone)
+
+        Then: Zeff = 7.42 * R^k
+        """
+        kh = self.viewer._kh
+        kl = self.viewer._kl
+        nist_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "NIST")
+
+        xs = np.array(xs, dtype=np.float64)
+        ys = np.array(ys, dtype=np.float64)
+        denom = xs + 1000.0
+        ok = np.isfinite(xs) & np.isfinite(ys) & (np.abs(denom) > 1e-6)
+        ratios = (ys[ok] + 1000.0) / denom[ok]
+        ratios = ratios[np.isfinite(ratios) & (ratios > 0)]
+        if len(ratios) == 0:
+            return None
+        r_mean = float(np.mean(ratios))
+        if r_mean <= 0:
+            return None
+
+        # Calibrate exponent from cortical bone (Zeff ≈ 13.8) vs water (Zeff = 7.42)
+        try:
+            bone_path = os.path.join(nist_dir, "Cortical_Bone_(ICRU-44).tsv")
+            if os.path.exists(bone_path):
+                bone = Material(bone_path)
+                hu_bone_hi = bone.HU(kh)
+                hu_bone_lo = bone.HU(kl)
+                r_bone = (hu_bone_lo + 1000) / (hu_bone_hi + 1000)
+                if r_bone > 0 and abs(r_bone - 1.0) > 1e-8:
+                    k = np.log(13.8 / 7.42) / np.log(r_bone)
+                else:
+                    k = 3.0
+            else:
+                k = 3.0
+        except Exception:
+            k = 3.0
+
+        zeff_vals = 7.42 * np.power(ratios, k)
+        zeff_vals = zeff_vals[np.isfinite(zeff_vals)]
+        if len(zeff_vals) == 0:
+            return None
+        z_mean = float(np.mean(zeff_vals))
+        z_sd = float(np.std(zeff_vals, ddof=1)) if len(zeff_vals) > 1 else None
+        return z_mean, z_sd
+
+    def _compute_iodine_concentration(self, xs, ys):
+        """Estimate iodine concentration by projection onto a NIST water+iodine basis.
+
+        The basis vector is the predicted change from water to water containing
+        1 mg iodine per mL. The projection coefficient is therefore directly in
+        mg/mL, without a fitted multiplier.
+        """
+        if len(xs) == 0:
+            return None
+        nist_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "NIST")
+        water_path = os.path.join(nist_dir, "Water.tsv")
+        iodine_path = os.path.join(nist_dir, "Iodine.tsv")
+        if not (os.path.exists(water_path) and os.path.exists(iodine_path)):
+            return None
+        try:
+            water = Material(water_path)
+            iodine = Material(iodine_path)
+            wx, wy = self.viewer._mat_scatter_xy(water)
+            ix, iy = self._iodine_solution_xy(1.0)
+        except Exception:
+            return None
+
+        v = np.array([ix - wx, iy - wy], dtype=np.float64)
+        denom = float(np.dot(v, v))
+        if not np.isfinite(denom) or denom <= 1e-12:
+            return None
+        pts = np.column_stack(
+            [np.asarray(xs, dtype=np.float64), np.asarray(ys, dtype=np.float64)]
+        )
+        ok = np.isfinite(pts[:, 0]) & np.isfinite(pts[:, 1])
+        if not np.any(ok):
+            return None
+        scale = self.fit_panel.spin_i_scale.value() if hasattr(self, "fit_panel") else 1.0
+        t = ((pts[ok] - np.array([wx, wy], dtype=np.float64)) @ v) / denom
+        conc = t * iodine.rho * 1000.0 * scale
+        conc = conc[np.isfinite(conc)]
+        if len(conc) == 0:
+            return None
+        mean = float(np.mean(conc))
+        sd = float(np.std(conc, ddof=1)) if len(conc) > 1 else None
+        return mean, sd
+
+    def _iodine_solution_xy(self, iodine_mg_ml):
+        kh = self.viewer._kh
+        kl = self.viewer._kl
+        kr = self.viewer._kr
+        iodine_rho = float(iodine_mg_ml) / 1000.0
+
+        def _hu(k):
+            mu = XM.MU("Water", k) + iodine_rho * XM.MU("Iodine", k)
+            return 1000.0 * (mu / XM.MU("Water", k) - 1.0)
+
+        hu_hi = _hu(kh)
+        hu_lo = _hu(kl)
+        if self.viewer._space == SPACE_RAW:
+            return hu_hi, hu_lo
+        hu_pe, hu_cs = get_HUpecs((kh, hu_hi), (kl, hu_lo), kr)
+        return hu_cs, hu_pe
+
     def _on_multi_fit_requested(self, rois: list):
         xs, ys, per_x, per_y = self.viewer.get_scat_pts_for_rois(rois)
         if len(xs) < 2:
@@ -4659,10 +5599,15 @@ class MainWindow(QMainWindow):
         self._fit_counter += 1
         fit_label = f"Fit {self._fit_counter} ({'+'.join(r.label for r in rois)})"
         color = rois[0].color if len(rois) == 1 else "#ffffff"
+        through_origin = self.fit_panel.chk_origin.isChecked()
+        raw_xs, raw_ys = self.viewer.get_raw_pts_for_rois(rois)
+        zeff = self._compute_zeff(raw_xs, raw_ys)
+        iodine = self._compute_iodine_concentration(xs, ys)
         # Store for per-slice recomputation
-        self._active_fits[fit_label] = (rois, color)
+        self._active_fits[fit_label] = (rois, color, through_origin)
         self.fit_panel.update_fit(
-            fit_label, rois, xs, ys, color=color, xs_per_roi=per_x, ys_per_roi=per_y
+            fit_label, rois, xs, ys, color=color, xs_per_roi=per_x, ys_per_roi=per_y,
+            through_origin=through_origin, zeff=zeff, iodine=iodine
         )
 
     def _on_fit_computed(self, fit_label, slope, intercept, x_lo, x_hi, color):
@@ -4679,6 +5624,121 @@ class MainWindow(QMainWindow):
         self.fit_panel._clear_all()
         self._fit_counter = 0
         self._active_fits.clear()
+
+    def _on_load_segmentation(self, paths):
+        if not paths:
+            return
+        # Determine reference volume (for shape and z-locs)
+        dv_ref = None
+        if (
+            self.viewer._dv_ct is not None
+            and getattr(self.viewer._dv_ct, "vol", None) is not None
+        ):
+            dv_ref = self.viewer._dv_ct
+        elif self.viewer._dv_lo is not None:
+            dv_ref = self.viewer._dv_lo
+
+        if dv_ref is None:
+            QMessageBox.information(
+                self,
+                "Load segmentation",
+                "Load XAD/CT data first before loading segmentation masks.",
+            )
+            return
+
+        target_shape = dv_ref.vol.shape  # (H, W, N)
+
+        for path in paths:
+            try:
+                mask, seg_z_locs = self._read_segmentation_mask(path)
+                mask = rotate_volume_array(mask, self.data_tab.rotation)
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "Segmentation load",
+                    f"Failed to load segmentation '{os.path.basename(path)}': {exc}",
+                )
+                continue
+
+            H, W, N = target_shape
+
+            if mask.shape == target_shape:
+                # Perfect match — use as-is
+                aligned_mask = mask
+            elif mask.shape[:2] == (H, W) and seg_z_locs is not None:
+                # Same in-plane size, different number of slices — match by Z position
+                try:
+                    aligned_mask = self._zmatch_seg_mask(
+                        mask, seg_z_locs, dv_ref.z_locs
+                    )
+                except Exception as exc:
+                    QMessageBox.warning(
+                        self,
+                        "Segmentation Z-match failed",
+                        f"Could not Z-match '{os.path.basename(path)}': {exc}",
+                    )
+                    continue
+            else:
+                QMessageBox.warning(
+                    self,
+                    "Segmentation shape mismatch",
+                    f"Segmentation '{os.path.basename(path)}' in-plane shape "
+                    f"{mask.shape[:2]} does not match CT {(H, W)}.\n"
+                    "Z-matching requires identical in-plane dimensions.",
+                )
+                continue
+
+            seg = Segmentation(os.path.basename(path), aligned_mask)
+            self.seg_tab.add_segmentation(seg)
+            self.viewer.add_segmentation(seg)
+            if self.viewer._active_segmentation is None:
+                self.viewer.set_active_segmentation(seg)
+                self.seg_tab.set_active_segmentation(seg)
+
+    def _read_segmentation_mask(self, path):
+        """Return (mask_bool_HWN, z_locs_array). z_locs may be None on error."""
+        if not os.path.exists(path):
+            raise FileNotFoundError(path)
+        import nibabel as nib
+
+        img = nib.load(path)
+        data = img.get_fdata(dtype=np.float32)
+        if data.ndim == 4:
+            data = data[..., 0]
+        if data.ndim != 3:
+            raise ValueError(f"Expected a 3-D NIfTI mask, got shape {data.shape}")
+        # NIfTI voxel layout is (X, Y, Z); transpose to (H=Y, W=X, N=Z)
+        mask = np.transpose(data != 0, (1, 0, 2))
+        # Extract Z world-coordinates from affine
+        n_slices = mask.shape[2]
+        aff = img.affine
+        z_locs = aff[2, 2] * np.arange(n_slices, dtype=np.float64) + aff[2, 3]
+        return mask, z_locs
+
+    @staticmethod
+    def _zmatch_seg_mask(seg_mask, seg_z, ref_z, tol_mm=1.0):
+        """
+        Remap seg_mask slices to ref_z by nearest-Z lookup.
+        Slices with no match within tol_mm are left as all-False.
+        Returns aligned mask with shape (H, W, len(ref_z)).
+        """
+        H, W, _ = seg_mask.shape
+        aligned = np.zeros((H, W, len(ref_z)), dtype=bool)
+        for dst_i, z in enumerate(ref_z):
+            diffs = np.abs(seg_z - z)
+            best = int(np.argmin(diffs))
+            if diffs[best] <= tol_mm:
+                aligned[:, :, dst_i] = seg_mask[:, :, best]
+        return aligned
+
+    def _on_segmentation_removed(self, seg):
+        self.viewer.remove_segmentation(seg)
+        if self.viewer._active_segmentation is seg:
+            self.viewer.set_active_segmentation(None)
+
+    def _on_segmentation_active_changed(self, seg):
+        self.viewer.set_active_segmentation(seg)
+        self.seg_tab.set_active_segmentation(seg)
 
     def _on_show_mat(self, mat):
         if self.viewer._current_histo().qimg is None:
@@ -4706,20 +5766,9 @@ class MainWindow(QMainWindow):
                 f"Could not find: {m1_name}, {m2_name}\nLoad them in the Materials tab first.",
             )
             return
-        # Distinct color per line by index across all pairs
-        _mix_colors = [
-            "#6ec6ff",
-            "#ffd166",
-            "#a8e6a3",
-            "#ff9f7f",
-            "#c9b1ff",
-            "#f9a8d4",
-            "#86efac",
-            "#fde68a",
-        ]
         all_pairs = self.mix_tab._default_pairs + self.mix_tab._pairs
         idx = next((i for i, (n, _, _) in enumerate(all_pairs) if n == name), 0)
-        color = _mix_colors[idx % len(_mix_colors)]
+        color = _MIX_COLORS[idx % len(_MIX_COLORS)]
         self.viewer.show_mixture_line(name, m1, m2, color=color)
 
     def _on_hide_mixture(self, name):
@@ -4739,219 +5788,22 @@ class MainWindow(QMainWindow):
 
     def _on_roles_changed(self):
         hi, lo = self.data_tab.get_hi_lo()
-        self.lbl_status.setText(
+        self._last_status = (
             f"Ready — High: {hi.name}  Low: {lo.name}"
             if hi and lo
             else "Assign High/Low roles in data tab."
         )
+        self.lbl_status.setText(self._last_status)
         self.meta_tab.set_entries(self.data_tab.entries)
 
-    def _on_save_state_action(self):
-        state_name = self.state_tab.ed_name.text().strip()
-        if not state_name:
-            QMessageBox.information(self, "Save state", "Enter a state name first.")
-            return
-        self._on_save_state(state_name)
-
-    def _on_save_state(self, state_name: str):
-        if not state_name:
-            QMessageBox.information(self, "Save state", "Enter a state name first.")
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save application state",
-            "",
-            "XAD State (*.xadstate);;JSON (*.json)",
-        )
-        if not path:
-            return
-        if not os.path.splitext(path)[1]:
-            path += ".xadstate"
-        try:
-            self._save_state(path, state_name)
-            self.state_tab.set_status(f"Saved state: {os.path.basename(path)}")
-        except Exception as exc:
-            QMessageBox.critical(self, "Save state", f"Failed to save state: {exc}")
-
-    def _on_load_state(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Open application state",
-            "",
-            "XAD State (*.xadstate *.json);;JSON (*.json)",
-        )
-        if not path:
-            return
-        try:
-            self._load_state(path)
-            self.state_tab.set_status(f"Loaded state: {os.path.basename(path)}")
-        except Exception as exc:
-            QMessageBox.critical(self, "Load state", f"Failed to load state: {exc}")
-
-    def _save_state(self, path, state_name: str):
-        state = {
-            "version": 1,
-            "name": state_name,
-            "created": datetime.datetime.utcnow().isoformat() + "Z",
-            "data_entries": [
-                {
-                    "name": entry.name,
-                    "folder": entry.folder,
-                    "role": entry.role,
-                    "slice_range": entry.slice_range,
-                }
-                for entry in self.data_tab.entries
-            ],
-            "conv_ct_path": self.data_tab.ct_path,
-            "window": {"wc": self.spin_wc.value(), "ww": self.spin_ww.value()},
-            "space": self.viewer._space,
-            "view": self.viewer._view,
-            "slice": self.viewer._sl,
-            "gauss": self.viewer._gauss,
-            "per_slice": self.viewer._per_slice,
-            "overlay_opacity": self.viewer._overlay_opacity,
-            "colormap": self.cbo_cmap.currentText(),
-            "ref_keV": self.spin_ref.value(),
-            "kh": self.data_tab.spin_kh.value(),
-            "kl": self.data_tab.spin_kl.value(),
-            "rois": [roi.to_dict() for roi in self.viewer._rois],
-            "active_fits": [
-                {
-                    "label": label,
-                    "roi_ids": [roi.id for roi in rois],
-                    "color": color,
-                }
-                for label, (rois, color) in self._active_fits.items()
-            ],
-            "materials": self.mat_tab.checked_materials(),
-            "mixtures": self.mix_tab.checked_pairs(),
-            "images": self.viewer.grab_state_images(),
-        }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
-
-    def _load_state(self, path):
-        with open(path, "r", encoding="utf-8") as f:
-            state = json.load(f)
-        self._restore_state(state)
-
-    def _restore_state(self, state):
-        self.viewer.clear_rois()
-        self.roi_panel.clear()
-        self.fit_panel._clear_all()
-        self._fit_counter = 0
-        self._active_fits.clear()
-
-        self.data_tab.load_state(state.get("data_entries", []), state.get("conv_ct_path"))
-        hi, lo = self.data_tab.get_hi_lo()
-        self._on_roles_changed()
-
-        self.spin_ref.blockSignals(True)
-        self.spin_ref.setValue(state.get("ref_keV", self.spin_ref.value()))
-        self.spin_ref.blockSignals(False)
-
-        wc = state.get("window", {}).get("wc", self.spin_wc.value())
-        ww = state.get("window", {}).get("ww", self.spin_ww.value())
-        self.spin_wc.blockSignals(True)
-        self.spin_ww.blockSignals(True)
-        self.spin_wc.setValue(wc)
-        self.spin_ww.setValue(ww)
-        self.spin_wc.blockSignals(False)
-        self.spin_ww.blockSignals(False)
-        self.viewer.set_window(wc, ww)
-
-        space = state.get("space", self.viewer._space)
-        if space in (SPACE_XAD, SPACE_RAW):
-            self.btn_space_xad.setChecked(space == SPACE_XAD)
-            self.btn_space_raw.setChecked(space == SPACE_RAW)
-            self._on_space(space)
-
-        view = state.get("view", self.viewer._view)
-        if view in ALL_VIEWS:
-            self._on_view(view)
-
-        self.chk_gauss.blockSignals(True)
-        self.chk_per_slice.blockSignals(True)
-        self.chk_gauss.setChecked(state.get("gauss", self.chk_gauss.isChecked()))
-        self.chk_per_slice.setChecked(state.get("per_slice", self.chk_per_slice.isChecked()))
-        self.chk_gauss.blockSignals(False)
-        self.chk_per_slice.blockSignals(False)
-        self.viewer.toggle_gauss(self.chk_gauss.isChecked())
-        self.viewer.set_per_slice(self.chk_per_slice.isChecked())
-
-        self.slider.blockSignals(True)
-        self.spin_sl.blockSignals(True)
-        self.slider.setMaximum(max(0, self.viewer.n_slices() - 1))
-        self.spin_sl.setMaximum(max(0, self.viewer.n_slices() - 1))
-        slice_index = int(state.get("slice", self.viewer._sl))
-        self.slider.setValue(slice_index)
-        self.spin_sl.setValue(slice_index)
-        self.slider.blockSignals(False)
-        self.spin_sl.blockSignals(False)
-        self.viewer.set_slice(slice_index)
-
-        self.cbo_cmap.blockSignals(True)
-        cmap = state.get("colormap", self.cbo_cmap.currentText())
-        if cmap in list(COLORMAPS.keys()):
-            self.cbo_cmap.setCurrentText(cmap)
-            self.viewer.set_colormap(cmap)
-        self.cbo_cmap.blockSignals(False)
-
-        self.mat_tab.set_checked_materials(state.get("materials", []))
-        self.mat_tab.recheck_all_visible()
-        self.mix_tab.set_checked_pairs(state.get("mixtures", []))
-        self.mix_tab.recheck_all_visible()
-
-        kh = state.get("kh", self.data_tab.spin_kh.value())
-        kl = state.get("kl", self.data_tab.spin_kl.value())
-        self.data_tab.spin_kh.blockSignals(True)
-        self.data_tab.spin_kl.blockSignals(True)
-        self.data_tab.spin_kh.setValue(kh)
-        self.data_tab.spin_kl.setValue(kl)
-        self.data_tab.spin_kh.blockSignals(False)
-        self.data_tab.spin_kl.blockSignals(False)
-
-        if hi and lo:
-            self._on_compute()
-            while hasattr(self, "_worker") and self._worker.isRunning():
-                QApplication.processEvents()
-
-        self.state_tab.ed_name.setText(state.get("name", self.state_tab.ed_name.text()))
-
-        roi_map = {}
-        for roi_spec in state.get("rois", []):
-            roi = ROI.from_dict(roi_spec)
-            self.viewer.add_roi(roi)
-            roi_map[roi.id] = roi
-
-        for fit_spec in state.get("active_fits", []):
-            roi_ids = fit_spec.get("roi_ids", [])
-            rois = [roi_map.get(rid) for rid in roi_ids if rid in roi_map]
-            if len(rois) < 2:
-                continue
-            color = fit_spec.get("color", "#ffffff")
-            label = fit_spec.get("label", f"Fit {self._fit_counter + 1}")
-            self._fit_counter += 1
-            self._active_fits[label] = (rois, color)
-            xs, ys, per_x, per_y = self.viewer.get_scat_pts_for_rois(rois)
-            self.fit_panel.update_fit(
-                label,
-                rois,
-                xs,
-                ys,
-                color=color,
-                xs_per_roi=per_x,
-                ys_per_roi=per_y,
-            )
-
-        self._on_roles_changed()
-        hi, lo = self.data_tab.get_hi_lo()
-        self.lbl_status.setText(
-            f"Ready — High: {hi.name}  Low: {lo.name}"
-            if hi and lo
-            else "Assign High/Low roles in data tab."
-        )
-        self.meta_tab.set_entries(self.data_tab.entries)
+    def _on_hover_value(self, text: str):
+        """Show cursor readout in the status bar; restore previous text when cleared."""
+        if not hasattr(self, "_last_status"):
+            self._last_status = ""
+        if text:
+            self.lbl_status.setText(text)
+        else:
+            self.lbl_status.setText(self._last_status)
 
     def _on_compute(self):
         hi, lo = self.data_tab.get_hi_lo()
@@ -4963,9 +5815,18 @@ class MainWindow(QMainWindow):
         kh = self.data_tab.spin_kh.value()
         kl = self.data_tab.spin_kl.value()
         kr = self.spin_ref.value()
+        label_hi, label_lo = self.data_tab.axis_labels()
         sl_range = self.data_tab.get_slice_range()
+        rot = self.data_tab.rotation
         self.btn_compute.setEnabled(False)
+        self._last_status = "Computing XAD…"
         self.lbl_status.setText("Computing XAD…")
+
+        # If a previous compute is still running, ask it to stop and wait.
+        if hasattr(self, "_worker") and self._worker is not None:
+            if self._worker.isRunning():
+                self._worker.requestInterruption()
+                self._worker.wait(2000)  # wait up to 2 s
 
         self._prog = QProgressDialog("Computing XAD decomposition…", None, 0, 100, self)
         self._prog.setWindowTitle("XAD Compute")
@@ -4975,39 +5836,38 @@ class MainWindow(QMainWindow):
         self._prog.setValue(0)
 
         self._worker = ComputeWorker(
-            hi.load(), lo.load(), kh, kl, kr, sl_range=sl_range
+            hi.load(rot), lo.load(rot), kh, kl, kr, sl_range=sl_range
         )
         self._worker.progress.connect(
             lambda cur, tot: self._prog.setValue(int(cur / tot * 100))
         )
         self._worker.done.connect(
-            lambda *a, kh=kh, kl=kl, kr=kr, hi_name=hi.name, lo_name=lo.name: (
+            lambda *a, kh=kh, kl=kl, kr=kr, label_hi=label_hi, label_lo=label_lo: (
                 self._prog.close(),
-                self._on_done(*a, kh=kh, kl=kl, kr=kr, hi_name=hi_name, lo_name=lo_name)
+                self._on_done(
+                    *a, kh=kh, kl=kl, kr=kr, label_hi=label_hi, label_lo=label_lo
+                ),
             )
         )
         self._worker.error.connect(self._on_error)
         self._worker.start()
 
-    def _on_done(self, pe, cs, lo_vol, z_locs, dv_lo, kh, kl, kr, hi_name, lo_name):
+    def _on_done(
+        self, pe, cs, lo_vol, hi_vol, z_locs, dv_lo, kh, kl, kr, label_hi, label_lo
+    ):
         self.btn_compute.setEnabled(True)
         H, W, N = lo_vol.shape
-        self.lbl_status.setText(f"Ready — {N} slices  {H}×{W} px")
+        self._last_status = f"Ready — {N} slices  {H}×{W} px"
+        self.lbl_status.setText(self._last_status)
         for w in (self.slider, self.spin_sl):
             w.blockSignals(True)
             w.setMaximum(N - 1)
             w.setValue(0)
             w.blockSignals(False)
-        dv_hi = next(e.load() for e in self.data_tab.entries if e.role == "High")
-        dv_lo_obj = next(e.load() for e in self.data_tab.entries if e.role == "Low")
-        try:
-            hi_vol, _, _ = z_match_volumes(dv_hi, dv_lo_obj)
-        except Exception:
-            hi_vol = lo_vol.copy()
-        dv_ct = self.data_tab._dv_ct
 
-        def _strip(n):
-            return os.path.splitext(n)[0]
+        if hi_vol is None:
+            hi_vol = lo_vol
+        dv_ct = self.data_tab._dv_ct
 
         self.viewer.load_data(
             pe,
@@ -5020,8 +5880,8 @@ class MainWindow(QMainWindow):
             kh=kh,
             kl=kl,
             kr=kr,
-            label_hi=_strip(hi_name),
-            label_lo=_strip(lo_name),
+            label_hi=label_hi,
+            label_lo=label_lo,
         )
         self.roi_panel.clear()
         self._fit_counter = 0
@@ -5052,12 +5912,16 @@ class MainWindow(QMainWindow):
 
     def _recompute_fits(self):
         """Recompute all active fits for the current slice."""
-        for fit_label, (rois, color) in list(self._active_fits.items()):
+        for fit_label, (rois, color, through_origin) in list(self._active_fits.items()):
             xs, ys, per_x, per_y = self.viewer.get_scat_pts_for_rois(rois)
             if len(xs) < 2:
                 continue
+            raw_xs, raw_ys = self.viewer.get_raw_pts_for_rois(rois)
+            zeff = self._compute_zeff(raw_xs, raw_ys)
+            iodine = self._compute_iodine_concentration(xs, ys)
             self.fit_panel.update_fit(
-                fit_label, rois, xs, ys, color=color, xs_per_roi=per_x, ys_per_roi=per_y
+                fit_label, rois, xs, ys, color=color, xs_per_roi=per_x, ys_per_roi=per_y,
+                through_origin=through_origin, zeff=zeff, iodine=iodine
             )
 
 
