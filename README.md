@@ -1,9 +1,17 @@
-OM DIT TE RUNNEN, DOE:
+***INFO***
 
-conda create -n xad_env python=3.11 -y
-conda activate xad_env
-pip install numpy==2.2.4 scipy pydicom==3.0.1 matplotlib==3.9.3 PyQt5
+Deze tool is gemaakt als onderdeel van mijn scriptie over materiaal kwantificatie op spectraal CT. De onderliggende decompositie techniek is ontwikkeld door A Schilham, R W van Hamersvelt, P A de Jong, and T Leiner. Zie https://github.com/asch99/XAD of https://www.nature.com/articles/s41598-025-12640-0 voor paper.
 
-ToDos:
+
+***How to run***
+
+1. conda create -n xad_env python=3.11 -y
+
+2. conda activate xad_env
+
+3. pip install numpy==2.2.4 scipy pydicom==3.0.1 matplotlib==3.9.3 PyQt5
+
+
+
 
 
